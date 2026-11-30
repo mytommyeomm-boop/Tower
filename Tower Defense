@@ -1,7 +1,8 @@
 --[[ ============================================================
-     TOWER MACRO v4.2  —  Final Bug Fix
-     - แก้บั๊ก Disconnect nil (Slider Error)
-     - เสถียรภาพ 100% ไม่มี Error ใน Console
+     TOWER MACRO v4.3  —  Placement Fix & Minimize UI
+     - เพิ่มปุ่มย่อ UI (—) ไม่ให้บังจอเวลาวางแทงค์
+     - Hook ปลอดภัยขึ้น ป้องกันเกมหน่วง
+     - สแกน Remote ได้ลึกขึ้น (Workspace, PlayerGui)
      ============================================================ ]]
 
 local Players           = game:GetService("Players")
@@ -9,9 +10,8 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local UIS               = game:GetService("UserInputService")
 local HttpService       = game:GetService("HttpService")
 local TweenService      = game:GetService("TweenService")
-local RunService        = game:GetService("RunService")
-local LocalPlayer       = Players.LocalPlayer
 local Workspace         = game:GetService("Workspace")
+local LocalPlayer       = Players.LocalPlayer
 
 local CONFIG = {
     SaveFile   = "tower_macro_v4.json",
@@ -88,7 +88,8 @@ function Log:add(msg, level)
     table.insert(self.Lines, 1, { text = line, level = level or "info" })
     while #self.Lines > CONFIG.LogMax do table.remove(self.Lines) end
     self.Version = self.Version + 1
-    print("[Macro]", msg)
+    -- ใช้ task.spawn เพื่อไม่ให้ print ไปหน่วง Hook หลัก
+    task.spawn(function() print("[Macro]", msg) end)
 end
 
 -- ============================================================
@@ -108,11 +109,20 @@ end
 
 local function getAllRemotes()
     local list = {}
-    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-            table.insert(list, obj)
+    local seen = {}
+    local function scan(folder)
+        for _, obj in ipairs(folder:GetDescendants()) do
+            if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
+                if not seen[obj] then
+                    seen[obj] = true
+                    table.insert(list, obj)
+                end
+            end
         end
     end
+    scan(ReplicatedStorage)
+    scan(LocalPlayer)
+    scan(Workspace)
     return list
 end
 
@@ -148,17 +158,22 @@ local function hookAll(auto)
         local ok = pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-                local entry = Registry[self]
-                if entry and Macro.Recording then
-                    local m = getnamecallmethod()
-                    if m == "FireServer" or m == "InvokeServer" then
-                        table.insert(Macro.Actions, {
-                            Time = tick() - Macro.StartTime,
-                            Type = entry.type,
-                            RemotePath = self:GetFullName(),
-                            Args = {...},
-                        })
-                        Log:add(string.format("⏺ [%s] %s", entry.type, self.Name), entry.type:lower())
+                local m = getnamecallmethod()
+                if m == "FireServer" or m == "InvokeServer" then
+                    local entry = Registry[self]
+                    if entry and Macro.Recording then
+                        -- ครอบ pcall และแยก Thread ทำงาน เพื่อให้การวางตัวไม่หน่วง
+                        pcall(function()
+                            table.insert(Macro.Actions, {
+                                Time = tick() - Macro.StartTime,
+                                Type = entry.type,
+                                RemotePath = self:GetFullName(),
+                                Args = {...},
+                            })
+                            task.spawn(function()
+                                Log:add(string.format("⏺ [%s] %s", entry.type, self.Name), entry.type:lower())
+                            end)
+                        end)
                     end
                 end
                 return oldNamecall(self, ...)
@@ -285,7 +300,7 @@ end
 function Macro:StartRecording()
     if not GlobalHookOK and not hookAll(true) then return end
     self.Actions, self.StartTime, self.Recording = {}, tick(), true
-    Log:add("⏺ เริ่มบันทึก", "success")
+    Log:add("⏺ เริ่มบันทึก — ถ้าหน้าต่างบังจอ ให้กดปุ่ม (—) มุมขวาบนเพื่อย่อ", "success")
 end
 
 function Macro:StopRecording()
@@ -385,7 +400,7 @@ end
 
 function Macro:_persist()
     if not has_fs then return end
-    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.2, macros=self.Macros}))
+    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.3, macros=self.Macros}))
 end
 
 function Macro:LoadAll()
@@ -569,26 +584,26 @@ local function createUI()
     corner(shine, 2)
 
     local titleLbl = Instance.new("TextLabel")
-    titleLbl.Size = UDim2.new(1, -100, 1, 0)
+    titleLbl.Size = UDim2.new(1, -120, 1, 0)
     titleLbl.Position = UDim2.fromOffset(16, 0)
     titleLbl.BackgroundTransparency = 1
-    titleLbl.Text = "🎯  TOWER MACRO"
+    titleLbl.Text = "🎯  MACRO"
     titleLbl.TextColor3 = Theme.Text
     titleLbl.Font, titleLbl.TextSize = Enum.Font.GothamBold, 17
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
     titleLbl.Parent = header
 
-    local verLbl = Instance.new("TextLabel")
-    verLbl.Size = UDim2.fromOffset(60, 20)
-    verLbl.Position = UDim2.new(1, -100, 0, 18)
-    verLbl.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
-    verLbl.BackgroundTransparency = 0.85
-    verLbl.Text = "v4.2"
-    verLbl.TextColor3 = Theme.Text
-    verLbl.Font, verLbl.TextSize = Enum.Font.GothamBold, 10
-    verLbl.Parent = header
-    corner(verLbl, 10)
+    -- ปุ่มย่อ UI (Minimize)
+    local minBtn = mkIconBtn(header, "—", Color3.fromRGB(80, 80, 80), function()
+        if f.Size.Y.Offset == 600 then
+            tw(f, 0.2, {Size = UDim2.fromOffset(380, 56)})
+        else
+            tw(f, 0.2, {Size = UDim2.fromOffset(380, 600)})
+        end
+    end, 34)
+    minBtn.Position = UDim2.new(1, -84, 0, 11)
 
+    -- ปุ่มปิด UI (Close)
     local closeBtn = mkIconBtn(header, "×", Color3.fromRGB(200, 60, 60), function()
         tw(f, 0.2, {Size = UDim2.fromOffset(340, 540), BackgroundTransparency = 1}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
         task.wait(0.2)
@@ -1202,7 +1217,7 @@ end
 -- ============================================================
 -- 🚀 Init
 -- ============================================================
-Log:add("🚀 Tower Macro v4.2 starting", "success")
+Log:add("🚀 Tower Macro v4.3 starting", "success")
 Macro:LoadAll()
 hookAll(true)
 createToggleButton()
