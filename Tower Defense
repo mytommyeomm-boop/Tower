@@ -1,8 +1,7 @@
 --[[ ============================================================
-     TOWER MACRO v4.3  —  Placement Fix & Minimize UI
-     - เพิ่มปุ่มย่อ UI (—) ไม่ให้บังจอเวลาวางแทงค์
-     - Hook ปลอดภัยขึ้น ป้องกันเกมหน่วง
-     - สแกน Remote ได้ลึกขึ้น (Workspace, PlayerGui)
+     TOWER MACRO v4.4  —  Mobile Executor Safe Patch
+     - แก้บั๊ก attempt to call a nil value (getnamecallmethod)
+     - เพิ่ม Safe Fallback ให้รันได้แม้ Executor ไม่สมบูรณ์
      ============================================================ ]]
 
 local Players           = game:GetService("Players")
@@ -88,7 +87,6 @@ function Log:add(msg, level)
     table.insert(self.Lines, 1, { text = line, level = level or "info" })
     while #self.Lines > CONFIG.LogMax do table.remove(self.Lines) end
     self.Version = self.Version + 1
-    -- ใช้ task.spawn เพื่อไม่ให้ print ไปหน่วง Hook หลัก
     task.spawn(function() print("[Macro]", msg) end)
 end
 
@@ -141,7 +139,7 @@ local GlobalHookOK = false
 local UI = {}
 
 -- ============================================================
--- 🔗 Hook System
+-- 🔗 Hook System (Mobile Safe)
 -- ============================================================
 local function hookAll(auto)
     local hooked = 0
@@ -154,15 +152,22 @@ local function hookAll(auto)
     end
     if hooked == 0 then Log:add("❌ ไม่พบ remote", "danger") return false end
 
+    -- ตรวจสอบว่ามี hookmetamethod หรือไม่ (บาง Executor มือถือไม่มี)
     if not GlobalHookOK and type(hookmetamethod) == "function" then
         local ok = pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-                local m = getnamecallmethod()
+                -- Safe check สำหรับ getnamecallmethod
+                local m = ""
+                if type(getnamecallmethod) == "function" then
+                    m = getnamecallmethod()
+                else
+                    m = "FireServer" -- Fallback สำหรับ Executor ที่ไม่รองรับ
+                end
+
                 if m == "FireServer" or m == "InvokeServer" then
                     local entry = Registry[self]
                     if entry and Macro.Recording then
-                        -- ครอบ pcall และแยก Thread ทำงาน เพื่อให้การวางตัวไม่หน่วง
                         pcall(function()
                             table.insert(Macro.Actions, {
                                 Time = tick() - Macro.StartTime,
@@ -181,11 +186,12 @@ local function hookAll(auto)
         end)
         if ok then
             GlobalHookOK = true
-            Log:add("✅ Global hook installed", "success")
+            Log:add("✅ Hook installed", "success")
         else
-            Log:add("❌ hookmetamethod failed", "danger")
-            return false
+            Log:add("⚠️ Hook ไม่สำเร็จ (Executor อาจไม่รองรับ)", "warning")
         end
+    elseif not GlobalHookOK then
+        Log:add("❌ Executor ของคุณไม่รองรับ hookmetamethod", "danger")
     end
 
     local counts = {}
@@ -194,7 +200,7 @@ local function hookAll(auto)
     for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
         if counts[t] then table.insert(parts, t..":"..counts[t]) end
     end
-    Log:add(string.format("🔗 Hooked %d remotes (%s)", hooked, table.concat(parts, " ")), "info")
+    Log:add(string.format("🔗 Found %d remotes (%s)", hooked, table.concat(parts, " ")), "info")
     return true
 end
 
@@ -400,7 +406,7 @@ end
 
 function Macro:_persist()
     if not has_fs then return end
-    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.3, macros=self.Macros}))
+    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.4, macros=self.Macros}))
 end
 
 function Macro:LoadAll()
@@ -593,7 +599,6 @@ local function createUI()
     titleLbl.TextXAlignment = Enum.TextXAlignment.Left
     titleLbl.Parent = header
 
-    -- ปุ่มย่อ UI (Minimize)
     local minBtn = mkIconBtn(header, "—", Color3.fromRGB(80, 80, 80), function()
         if f.Size.Y.Offset == 600 then
             tw(f, 0.2, {Size = UDim2.fromOffset(380, 56)})
@@ -603,7 +608,6 @@ local function createUI()
     end, 34)
     minBtn.Position = UDim2.new(1, -84, 0, 11)
 
-    -- ปุ่มปิด UI (Close)
     local closeBtn = mkIconBtn(header, "×", Color3.fromRGB(200, 60, 60), function()
         tw(f, 0.2, {Size = UDim2.fromOffset(340, 540), BackgroundTransparency = 1}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
         task.wait(0.2)
@@ -1217,7 +1221,7 @@ end
 -- ============================================================
 -- 🚀 Init
 -- ============================================================
-Log:add("🚀 Tower Macro v4.3 starting", "success")
+Log:add("🚀 Tower Macro v4.4 starting", "success")
 Macro:LoadAll()
 hookAll(true)
 createToggleButton()
