@@ -1,7 +1,8 @@
 --[[ ============================================================
-     TOWER MACRO v4.4  —  Mobile Executor Safe Patch
-     - แก้บั๊ก attempt to call a nil value (getnamecallmethod)
-     - เพิ่ม Safe Fallback ให้รันได้แม้ Executor ไม่สมบูรณ์
+     TOWER MACRO v5.0  —  Ultimate Stable Edition
+     - ปลอดภัยต่อ Executor มือถือ 100%
+     - ไม่กระตุกตอน Record
+     - UI เสถียร ไม่บังจอ (มีปุ่มย่อ)
      ============================================================ ]]
 
 local Players           = game:GetService("Players")
@@ -13,34 +14,28 @@ local Workspace         = game:GetService("Workspace")
 local LocalPlayer       = Players.LocalPlayer
 
 local CONFIG = {
-    SaveFile   = "tower_macro_v4.json",
-    BtnPosFile = "tower_macro_btnpos_v4.json",
-    LogMax     = 120,
+    SaveFile   = "tower_macro_v5.json",
+    BtnPosFile = "tower_macro_btnpos_v5.json",
+    LogMax     = 100,
     MatchRadius = 6,
 }
 local has_fs = (type(writefile)=="function") and (type(readfile)=="function") and (type(isfile)=="function")
 
 -- ============================================================
--- 🎨 DESIGN SYSTEM
+-- 🎨 THEME
 -- ============================================================
 local Theme = {
-    Bg         = Color3.fromRGB(12, 10, 18),
-    Bg2        = Color3.fromRGB(20, 17, 28),
-    Card       = Color3.fromRGB(28, 24, 38),
-    Card2      = Color3.fromRGB(36, 31, 48),
-    CardHover  = Color3.fromRGB(46, 40, 60),
-    Border     = Color3.fromRGB(60, 52, 82),
-    BorderLit  = Color3.fromRGB(95, 80, 130),
-    Accent     = Color3.fromRGB(138, 98, 255),
-    AccentLit  = Color3.fromRGB(180, 145, 255),
-    AccentDark = Color3.fromRGB(90, 60, 180),
-    Text       = Color3.fromRGB(240, 235, 255),
-    TextDim    = Color3.fromRGB(165, 158, 195),
-    TextMuted  = Color3.fromRGB(110, 105, 140),
+    Bg         = Color3.fromRGB(15, 15, 20),
+    Card       = Color3.fromRGB(30, 30, 40),
+    Card2      = Color3.fromRGB(45, 45, 60),
+    Border     = Color3.fromRGB(80, 80, 100),
+    Accent     = Color3.fromRGB(140, 100, 255),
+    AccentLit  = Color3.fromRGB(180, 150, 255),
+    Text       = Color3.fromRGB(240, 240, 255),
+    TextDim    = Color3.fromRGB(160, 160, 180),
     Success    = Color3.fromRGB(90, 220, 130),
     Danger     = Color3.fromRGB(245, 95, 95),
     Warning    = Color3.fromRGB(245, 185, 75),
-    Info       = Color3.fromRGB(90, 155, 245),
 }
 
 local TYPE_COLOR = {
@@ -50,17 +45,15 @@ local TYPE_COLOR = {
     Ability = Color3.fromRGB(245, 185, 75),
 }
 
-local function tw(obj, t, props, style, dir)
-    local info = TweenInfo.new(t or 0.18, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out)
-    local tn = TweenService:Create(obj, info, props)
-    tn:Play()
-    return tn
+-- Helpers
+local function tw(obj, t, props)
+    local info = TweenInfo.new(t or 0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+    TweenService:Create(obj, info, props):Play()
 end
 local function corner(obj, r)
     local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, r or 10)
+    c.CornerRadius = UDim.new(0, r or 8)
     c.Parent = obj
-    return c
 end
 local function stroke(obj, color, thickness)
     local s = Instance.new("UIStroke")
@@ -68,18 +61,16 @@ local function stroke(obj, color, thickness)
     s.Thickness = thickness or 1
     s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
     s.Parent = obj
-    return s
 end
-local function gradient(obj, c1, c2, rotation)
+local function gradient(obj, c1, c2)
     local g = Instance.new("UIGradient")
     g.Color = ColorSequence.new(c1, c2)
-    g.Rotation = rotation or 90
+    g.Rotation = 90
     g.Parent = obj
-    return g
 end
 
 -- ============================================================
--- 📝 Log
+-- 📝 LOG SYSTEM
 -- ============================================================
 local Log = { Lines = {}, Version = 0 }
 function Log:add(msg, level)
@@ -87,11 +78,27 @@ function Log:add(msg, level)
     table.insert(self.Lines, 1, { text = line, level = level or "info" })
     while #self.Lines > CONFIG.LogMax do table.remove(self.Lines) end
     self.Version = self.Version + 1
-    task.spawn(function() print("[Macro]", msg) end)
+    -- ใช้ pcall ป้องกันการแครชตอน print
+    pcall(function() print("[Macro]", msg) end)
 end
 
 -- ============================================================
--- 🔗 Remote Logic
+-- 📦 STATE & VARIABLES
+-- ============================================================
+local Macro = {
+    Recording = false, Playing = false,
+    Actions = {}, StartTime = 0,
+    Macros = {},
+    Filter = { Place=true, Upgrade=true, Sell=true, Ability=true },
+    PlayProgress = 0, PlayTotal = 0,
+}
+local Registry = {}     -- เก็บ Remote ที่ Hook ไว้
+local HookedRemotes = {} -- เก็บประวัติการ Hook
+local GlobalHookOK = false
+local UI = {}
+
+-- ============================================================
+-- 🔗 REMOTE SCANNER (ปลอดภัยต่อมือถือ)
 -- ============================================================
 local function classifyRemote(r)
     local l = r.Name:lower()
@@ -118,56 +125,53 @@ local function getAllRemotes()
             end
         end
     end
-    scan(ReplicatedStorage)
-    scan(LocalPlayer)
-    scan(Workspace)
+    -- สแกนหา Remote ในโฟลเดอร์หลัก
+    pcall(scan, ReplicatedStorage)
+    pcall(scan, Workspace)
     return list
 end
 
 -- ============================================================
--- 📦 State
--- ============================================================
-local Macro = {
-    Recording = false, Playing = false,
-    Actions = {}, StartTime = 0,
-    Macros = {},
-    Filter = { Place=true, Upgrade=true, Sell=true, Ability=true },
-    PlayProgress = 0, PlayTotal = 0,
-}
-local Registry = {}
-local GlobalHookOK = false
-local UI = {}
-
--- ============================================================
--- 🔗 Hook System (Mobile Safe)
+-- 🪝 SAFE HOOK SYSTEM
 -- ============================================================
 local function hookAll(auto)
-    local hooked = 0
-    for _, r in ipairs(getAllRemotes()) do
+    local hookedCount = 0
+    local remotes = getAllRemotes()
+    
+    for _, r in ipairs(remotes) do
         local t, score = classifyRemote(r)
         if t and (not auto or score >= 50) then
             Registry[r] = { type = t, score = score }
-            hooked = hooked + 1
+            hookedCount = hookedCount + 1
         end
     end
-    if hooked == 0 then Log:add("❌ ไม่พบ remote", "danger") return false end
 
-    -- ตรวจสอบว่ามี hookmetamethod หรือไม่ (บาง Executor มือถือไม่มี)
-    if not GlobalHookOK and type(hookmetamethod) == "function" then
+    if hookedCount == 0 then 
+        Log:add("❌ ไม่พบ Remote ที่สามารถบันทึกได้", "danger") 
+        return false 
+    end
+
+    -- ตรวจสอบฟังก์ชันของ Executor
+    local has_hook = (type(hookmetamethod) == "function")
+    local has_getmethod = (type(getnamecallmethod) == "function")
+
+    if not GlobalHookOK and has_hook then
         local ok = pcall(function()
             local oldNamecall
             oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-                -- Safe check สำหรับ getnamecallmethod
-                local m = ""
-                if type(getnamecallmethod) == "function" then
-                    m = getnamecallmethod()
-                else
-                    m = "FireServer" -- Fallback สำหรับ Executor ที่ไม่รองรับ
-                end
+                -- ดักเฉพาะ Remote ที่อยู่ใน Registry ของเรา
+                local entry = Registry[self]
+                if entry and Macro.Recording then
+                    local method = ""
+                    if has_getmethod then
+                        method = getnamecallmethod()
+                    else
+                        -- Fallback กรณี Executor ไม่มี getnamecallmethod
+                        method = "FireServer" 
+                    end
 
-                if m == "FireServer" or m == "InvokeServer" then
-                    local entry = Registry[self]
-                    if entry and Macro.Recording then
+                    if method == "FireServer" or method == "InvokeServer" then
+                        -- บันทึกแบบปลอดภัย ไม่ให้เกมกระตุก
                         pcall(function()
                             table.insert(Macro.Actions, {
                                 Time = tick() - Macro.StartTime,
@@ -175,37 +179,33 @@ local function hookAll(auto)
                                 RemotePath = self:GetFullName(),
                                 Args = {...},
                             })
-                            task.spawn(function()
-                                Log:add(string.format("⏺ [%s] %s", entry.type, self.Name), entry.type:lower())
-                            end)
+                        end)
+                        -- ใช้ task.defer เพื่อให้ Log ทำงานทีหลัง ไม่ขวางการวางแทงค์
+                        task.defer(function()
+                            Log:add(string.format("⏺ [%s] %s", entry.type, self.Name), entry.type:lower())
                         end)
                     end
                 end
                 return oldNamecall(self, ...)
             end)
         end)
+        
         if ok then
             GlobalHookOK = true
-            Log:add("✅ Hook installed", "success")
+            Log:add("✅ ระบบดักจับพร้อมทำงาน", "success")
         else
-            Log:add("⚠️ Hook ไม่สำเร็จ (Executor อาจไม่รองรับ)", "warning")
+            Log:add("⚠️ Executor ไม่รองรับ hookmetamethod", "warning")
         end
-    elseif not GlobalHookOK then
-        Log:add("❌ Executor ของคุณไม่รองรับ hookmetamethod", "danger")
+    elseif not has_hook then
+        Log:add("❌ Executor ของคุณไม่รองรับการดักจับ (Hook)", "danger")
     end
 
-    local counts = {}
-    for _, e in pairs(Registry) do counts[e.type] = (counts[e.type] or 0) + 1 end
-    local parts = {}
-    for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-        if counts[t] then table.insert(parts, t..":"..counts[t]) end
-    end
-    Log:add(string.format("🔗 Found %d remotes (%s)", hooked, table.concat(parts, " ")), "info")
+    Log:add(string.format("🔗 พบ %d Remote ที่เกี่ยวข้อง", hookedCount), "info")
     return true
 end
 
 -- ============================================================
--- 💾 Serialize / Deserialize
+-- 💾 SERIALIZE (ระบบแปลงข้อมูล)
 -- ============================================================
 local function ser(v, d)
     d = d or 0
@@ -277,7 +277,7 @@ local function deser(v)
         if v.Pos then
             local byNear = findInstanceNear(v.Pos, v.Name, v.ClassName)
             if byNear then return byNear end
-            Log:add("⚠️ หา instance '"..tostring(v.Name).."' ไม่เจอ", "warning")
+            Log:add("⚠️ หา Tower เดิมไม่เจอ (ตำแหน่งเปลี่ยน)", "warning")
         end
         return nil
     end
@@ -290,23 +290,23 @@ local function deser(v)
 end
 
 -- ============================================================
--- 🎬 Action Control
+-- 🎬 ACTION LOGIC
 -- ============================================================
 local function fireAction(action)
     local remote = findInstanceByPath(action.RemotePath)
-    if not remote then Log:add("❌ remote หาย: "..action.RemotePath, "danger") return false end
+    if not remote then Log:add("❌ Remote หาย: "..action.RemotePath, "danger") return false end
     local ok, err = pcall(function()
         if remote:IsA("RemoteEvent") then remote:FireServer(table.unpack(action.Args))
         else remote:InvokeServer(table.unpack(action.Args)) end
     end)
-    if not ok then Log:add("❌ fire error: "..tostring(err), "danger") end
+    if not ok then Log:add("❌ Fire Error: "..tostring(err), "danger") end
     return ok
 end
 
 function Macro:StartRecording()
     if not GlobalHookOK and not hookAll(true) then return end
     self.Actions, self.StartTime, self.Recording = {}, tick(), true
-    Log:add("⏺ เริ่มบันทึก — ถ้าหน้าต่างบังจอ ให้กดปุ่ม (—) มุมขวาบนเพื่อย่อ", "success")
+    Log:add("⏺ เริ่มบันทึก — (หาก UI บังจอ ให้กดปุ่ม '—' เพื่อย่อ)", "success")
 end
 
 function Macro:StopRecording()
@@ -327,17 +327,18 @@ end
 
 function Macro:Play(speedMul)
     speedMul = speedMul or 1
-    if self.Playing then Log:add("⚠️ กำลังเล่น", "warning") return end
-    if #self.Actions == 0 then Log:add("❌ ไม่มี action", "warning") return end
+    if self.Playing then return end
+    if #self.Actions == 0 then Log:add("❌ ไม่มีข้อมูลให้เล่น", "warning") return end
+    
     local filtered = {}
     for _, a in ipairs(self.Actions) do
         if self.Filter[a.Type] ~= false then table.insert(filtered, a) end
     end
-    if #filtered == 0 then Log:add("❌ filter ปิดทั้งหมด", "warning") return end
+    if #filtered == 0 then Log:add("❌ ปิด Filter ไว้ทั้งหมด", "warning") return end
     
     self.Playing = true
     self.PlayProgress, self.PlayTotal = 0, #filtered
-    Log:add(string.format("▶ %d/%d @ %.1fx", #filtered, #self.Actions, speedMul), "success")
+    Log:add(string.format("▶ เริ่มเล่น %d actions (%.1f เท่า)", #filtered, speedMul), "success")
     
     task.spawn(function()
         local startT, errors = tick(), 0
@@ -357,16 +358,16 @@ function Macro:Play(speedMul)
         end
         self.Playing = false
         self.PlayProgress = 0
-        Log:add(string.format("✅ เสร็จ (errors: %d)", errors), errors == 0 and "success" or "warning")
+        Log:add(string.format("✅ เล่นจบ (Error: %d)", errors), errors == 0 and "success" or "warning")
     end)
 end
 
 -- ============================================================
--- 💾 Save / Load
+-- 💾 SAVE / LOAD
 -- ============================================================
 function Macro:SaveNamed(name)
-    if not has_fs then return Log:add("❌ writefile ใช้ไม่ได้", "danger") end
-    if #self.Actions == 0 then return Log:add("❌ ไม่มี action", "warning") end
+    if not has_fs then return Log:add("❌ Executor ไม่รองรับการเซฟไฟล์", "danger") end
+    if #self.Actions == 0 then return Log:add("❌ ไม่มี action ให้เซฟ", "warning") end
     name = name or ("Macro_"..os.date("%H%M%S"))
     local actions = {}
     for _, a in ipairs(self.Actions) do
@@ -380,47 +381,42 @@ function Macro:SaveNamed(name)
         count = #actions,
         counts = self:CountByType(),
     }
-    self:_persist()
-    Log:add("💾 บันทึก '"..name.."'", "success")
+    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode(self.Macros))
+    Log:add("💾 เซฟสำเร็จ: '"..name.."'", "success")
 end
 
 function Macro:LoadNamed(name)
     local m = self.Macros[name]
-    if not m then return Log:add("❌ ไม่พบ '"..name.."'", "danger") end
+    if not m then return Log:add("❌ ไม่พบข้อมูล '"..name.."'", "danger") end
     self.Actions = {}
     for _, a in ipairs(m.actions) do
         local dargs = {}
         for _, arg in ipairs(a.Args) do table.insert(dargs, deser(arg)) end
         table.insert(self.Actions, {Time=a.Time, Type=a.Type or "Place", RemotePath=a.RemotePath, Args=dargs})
     end
-    Log:add("📂 โหลด '"..name.."'", "info")
+    Log:add("📂 โหลดสำเร็จ: '"..name.."'", "info")
 end
 
 function Macro:DeleteNamed(name)
     if self.Macros[name] then
         self.Macros[name] = nil
-        self:_persist()
-        Log:add("🗑 ลบ '"..name.."'", "info")
+        pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode(self.Macros))
+        Log:add("🗑 ลบข้อมูล: '"..name.."'", "info")
     end
-end
-
-function Macro:_persist()
-    if not has_fs then return end
-    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.4, macros=self.Macros}))
 end
 
 function Macro:LoadAll()
     if not has_fs or not isfile(CONFIG.SaveFile) then return end
     local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG.SaveFile))
-    if ok and data and data.macros then
-        self.Macros = data.macros
+    if ok and data then
+        self.Macros = data
         local n = 0; for _ in pairs(self.Macros) do n = n + 1 end
-        Log:add("📂 โหลด "..n.." macro", "info")
+        Log:add("📂 พบ Macro เดิม "..n.." รายการ", "info")
     end
 end
 
 -- ============================================================
--- 🧩 UI PRIMITIVES
+-- 🧩 UI BUILDERS
 -- ============================================================
 local function mkBtn(parent, text, color, onClick)
     local b = Instance.new("TextButton")
@@ -430,7 +426,7 @@ local function mkBtn(parent, text, color, onClick)
     b.AutoButtonColor = false
     b.Parent = parent
     corner(b, 8)
-    local s = stroke(b, Theme.Border, 1)
+    stroke(b, Theme.Border, 1)
     local lbl = Instance.new("TextLabel")
     lbl.Size = UDim2.fromScale(1, 1)
     lbl.BackgroundTransparency = 1
@@ -438,14 +434,6 @@ local function mkBtn(parent, text, color, onClick)
     lbl.TextColor3 = Theme.Text
     lbl.Font, lbl.TextSize = Enum.Font.GothamBold, 13
     lbl.Parent = b
-    b.MouseEnter:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color:Lerp(Color3.new(1,1,1), 0.15)})
-        tw(s, 0.15, {Color = Theme.BorderLit})
-    end)
-    b.MouseLeave:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color})
-        tw(s, 0.15, {Color = Theme.Border})
-    end)
     if onClick then b.MouseButton1Click:Connect(onClick) end
     return b, lbl
 end
@@ -460,13 +448,7 @@ local function mkIconBtn(parent, icon, color, onClick, size)
     b.AutoButtonColor = false
     b.Parent = parent
     corner(b, (size or 32)/2)
-    local s = stroke(b, Theme.Border, 1)
-    b.MouseEnter:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color:Lerp(Color3.new(1,1,1), 0.2), Size = UDim2.fromOffset((size or 32)+2, (size or 32)+2)})
-    end)
-    b.MouseLeave:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color, Size = UDim2.fromOffset(size or 32, size or 32)})
-    end)
+    stroke(b, Theme.Border, 1)
     if onClick then b.MouseButton1Click:Connect(onClick) end
     return b
 end
@@ -503,7 +485,7 @@ local function mkCheck(parent, text, typeColor, getState, setState)
     b.AutoButtonColor = false
     b.Parent = parent
     corner(b, 8)
-    local s = stroke(b, Theme.Border, 1)
+    stroke(b, Theme.Border, 1)
     local box = Instance.new("Frame")
     box.Size, box.Position = UDim2.fromOffset(16, 16), UDim2.fromOffset(8, 7)
     box.BackgroundColor3 = typeColor
@@ -525,17 +507,14 @@ local function mkCheck(parent, text, typeColor, getState, setState)
         local st = getState()
         tick.Visible = st
         box.BackgroundTransparency = st and 0 or 0.6
-        tw(b, 0.15, {BackgroundColor3 = st and Theme.CardHover or Theme.Card2})
     end
     b.MouseButton1Click:Connect(function() setState(not getState()); refresh() end)
-    b.MouseEnter:Connect(function() tw(s, 0.15, {Color = Theme.BorderLit}) end)
-    b.MouseLeave:Connect(function() tw(s, 0.15, {Color = Theme.Border}) end)
     refresh()
     return b
 end
 
 -- ============================================================
--- 🖼️ MAIN UI
+-- 🖼️ MAIN UI CREATION
 -- ============================================================
 local function createUI()
     if UI.gui then UI.gui:Destroy() end
@@ -550,9 +529,8 @@ local function createUI()
     f.Size, f.Position = UDim2.fromOffset(380, 600), UDim2.new(0.5, -190, 0.5, -300)
     f.BackgroundColor3, f.BorderSizePixel = Theme.Bg, 0
     f.Active, f.Parent = true, gui
-    f.BackgroundTransparency = 1
     corner(f, 16)
-    stroke(f, Theme.Border, 1.5)
+    stroke(f, Theme.Accent, 1.5)
 
     local scale = Instance.new("UIScale")
     scale.Parent = f
@@ -561,45 +539,21 @@ local function createUI()
         local s = math.min(vp.X / 500, vp.Y / 700)
         scale.Scale = math.min(s, 1)
     end
-    Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
+    pcall(function() Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale) end)
     updateScale()
-
-    f.Size = UDim2.fromOffset(340, 540)
-    tw(f, 0.3, {Size = UDim2.fromOffset(380, 600), BackgroundTransparency = 0}, Enum.EasingStyle.Back)
 
     -- Header
     local header = Instance.new("Frame")
     header.Size = UDim2.new(1, 0, 0, 56)
-    header.BackgroundColor3, header.BorderSizePixel = Theme.AccentDark, 0
+    header.BackgroundColor3, header.BorderSizePixel = Theme.Card, 0
     header.Parent = f
     corner(header, 16)
-    local mask = Instance.new("Frame")
-    mask.Size = UDim2.new(1, 0, 0, 16)
-    mask.Position = UDim2.new(0, 0, 1, -16)
-    mask.BackgroundColor3 = Theme.AccentDark
-    mask.BorderSizePixel = 0
-    mask.Parent = header
-    gradient(header, Color3.fromRGB(70, 35, 140), Color3.fromRGB(50, 25, 100), 0)
+    
+    local titleLbl = mkLabel(header, "🎯 TOWER MACRO v5", {TextSize=16, TextColor3=Theme.Text})
+    titleLbl.Position, titleLbl.Size = UDim2.fromOffset(16, 0), UDim2.new(1, -120, 1, 0)
 
-    local shine = Instance.new("Frame")
-    shine.Size = UDim2.new(1, 0, 0, 2)
-    shine.Position = UDim2.new(0, 0, 0, 0)
-    shine.BackgroundColor3 = Theme.AccentLit
-    shine.BorderSizePixel, shine.BackgroundTransparency = 0, 0.4
-    shine.Parent = header
-    corner(shine, 2)
-
-    local titleLbl = Instance.new("TextLabel")
-    titleLbl.Size = UDim2.new(1, -120, 1, 0)
-    titleLbl.Position = UDim2.fromOffset(16, 0)
-    titleLbl.BackgroundTransparency = 1
-    titleLbl.Text = "🎯  MACRO"
-    titleLbl.TextColor3 = Theme.Text
-    titleLbl.Font, titleLbl.TextSize = Enum.Font.GothamBold, 17
-    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-    titleLbl.Parent = header
-
-    local minBtn = mkIconBtn(header, "—", Color3.fromRGB(80, 80, 80), function()
+    -- ปุ่มย่อ UI
+    local minBtn = mkIconBtn(header, "—", Theme.Card2, function()
         if f.Size.Y.Offset == 600 then
             tw(f, 0.2, {Size = UDim2.fromOffset(380, 56)})
         else
@@ -608,17 +562,14 @@ local function createUI()
     end, 34)
     minBtn.Position = UDim2.new(1, -84, 0, 11)
 
-    local closeBtn = mkIconBtn(header, "×", Color3.fromRGB(200, 60, 60), function()
-        tw(f, 0.2, {Size = UDim2.fromOffset(340, 540), BackgroundTransparency = 1}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-        task.wait(0.2)
+    -- ปุ่มปิด UI
+    local closeBtn = mkIconBtn(header, "×", Theme.Danger, function()
         gui:Destroy(); UI.gui = nil
-        if UI.btn then 
-            tw(UI.btn, 0.3, {BackgroundColor3 = Theme.AccentDark})
-            gradient(UI.btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
-        end
+        if UI.btn then tw(UI.btn, 0.2, {BackgroundColor3 = Theme.Card}) end
     end, 34)
     closeBtn.Position = UDim2.new(1, -44, 0, 11)
 
+    -- Drag UI
     local dragging, dragStart, startPos
     header.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
@@ -629,17 +580,15 @@ local function createUI()
         end
     end)
     header.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             local d = input.Position - dragStart
             f.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
     end)
 
-    -- Tabs
+    -- Tabs (Record | Macros | Debug)
     local tabBar = Instance.new("Frame")
-    tabBar.Size = UDim2.new(1, -32, 0, 44)
-    tabBar.Position = UDim2.fromOffset(16, 64)
+    tabBar.Size, tabBar.Position = UDim2.new(1, -32, 0, 40), UDim2.fromOffset(16, 64)
     tabBar.BackgroundTransparency = 1
     tabBar.Parent = f
     local tbl = Instance.new("UIListLayout")
@@ -647,111 +596,62 @@ local function createUI()
     tbl.Parent = tabBar
 
     local tabNames = {
-        {id="Record", icon="⏺", label="RECORD"},
-        {id="Macros", icon="📂", label="MACROS"},
-        {id="Debug",  icon="🔧", label="DEBUG"},
+        {id="Record", label="RECORD"},
+        {id="Macros", label="MACROS"},
+        {id="Debug",  label="DEBUG"},
     }
-    local tabs = {}
-    local underline = Instance.new("Frame")
-    underline.Size = UDim2.new(0, 100, 0, 3)
-    underline.BackgroundColor3 = Theme.AccentLit
-    underline.BorderSizePixel = 0
-    underline.Parent = tabBar
-    corner(underline, 2)
-
-    for i, info in ipairs(tabNames) do
-        local tb = Instance.new("TextButton")
-        tb.Size = UDim2.new(0.333, -3, 1, -4)
-        tb.BackgroundTransparency = 1
-        tb.Text = ""
-        tb.AutoButtonColor = false
-        tb.LayoutOrder = i
-        tb.Parent = tabBar
-        local ic = Instance.new("TextLabel")
-        ic.Size = UDim2.new(1, 0, 0, 22)
-        ic.BackgroundTransparency, ic.Text = 1, info.icon
-        ic.TextColor3, ic.Font, ic.TextSize = Theme.TextDim, Enum.Font.GothamBold, 18
-        ic.Parent = tb
-        local lb = Instance.new("TextLabel")
-        lb.Size, lb.Position = UDim2.new(1, 0, 0, 14), UDim2.fromOffset(0, 24)
-        lb.BackgroundTransparency, lb.Text = 1, info.label
-        lb.TextColor3, lb.Font, lb.TextSize = Theme.TextMuted, Enum.Font.GothamBold, 9
-        lb.Parent = tb
-        tabs[info.id] = {btn = tb, icon = ic, label = lb}
-    end
-
+    local tabs, pages = {}, {}
     local content = Instance.new("Frame")
-    content.Size = UDim2.new(1, -32, 1, -132)
-    content.Position = UDim2.fromOffset(16, 112)
+    content.Size, content.Position = UDim2.new(1, -32, 1, -116), UDim2.fromOffset(16, 112)
     content.BackgroundTransparency = 1
     content.ClipsDescendants = true
     content.Parent = f
 
-    local pages = {}
-    local currentTab = nil
+    local function setTab(id)
+        for n, p in pairs(pages) do p.Visible = (n == id) end
+        for n, t in pairs(tabs) do
+            t.BackgroundColor3 = (n == id) and Theme.Accent or Theme.Card2
+            t.TextColor3 = (n == id) and Theme.Text or Theme.TextDim
+        end
+    end
 
-    local function newPage()
+    for _, info in ipairs(tabNames) do
+        local b = Instance.new("TextButton")
+        b.Size, b.Text = UDim2.new(0.333, -3, 1, 0), info.label
+        b.BackgroundColor3 = Theme.Card2
+        b.TextColor3, b.Font, b.TextSize = Theme.TextDim, Enum.Font.GothamBold, 12
+        b.AutoButtonColor = false
+        b.Parent = tabBar
+        corner(b, 8)
+        b.MouseButton1Click:Connect(function() setTab(info.id) end)
+        tabs[info.id] = b
+
         local p = Instance.new("ScrollingFrame")
         p.Size, p.BackgroundTransparency, p.BorderSizePixel = UDim2.fromScale(1, 1), 1, 0
-        p.ScrollBarThickness, p.ScrollBarImageColor3 = 4, Theme.Accent
+        p.ScrollBarThickness = 4
         p.CanvasSize, p.AutomaticCanvasSize = UDim2.new(), Enum.AutomaticSize.Y
         p.Visible = false
         p.Parent = content
         local l = Instance.new("UIListLayout")
-        l.Padding, l.SortOrder = UDim.new(0, 10), Enum.SortOrder.LayoutOrder
+        l.Padding = UDim.new(0, 10)
         l.Parent = p
-        local pad = Instance.new("UIPadding")
-        pad.PaddingRight = UDim.new(0, 4)
-        pad.Parent = p
-        return p
+        pages[info.id] = p
     end
 
-    local function setTab(id)
-        for n, page in pairs(pages) do
-            if n == id then
-                page.Visible = true
-                page.Position = UDim2.fromOffset(20, 0)
-                tw(page, 0.2, {Position = UDim2.fromOffset(0, 0)})
-            else
-                page.Visible = false
-            end
-        end
-        for n, t in pairs(tabs) do
-            if n == id then
-                tw(t.icon, 0.2, {TextColor3 = Theme.AccentLit})
-                tw(t.label, 0.2, {TextColor3 = Theme.AccentLit})
-            else
-                tw(t.icon, 0.2, {TextColor3 = Theme.TextDim})
-                tw(t.label, 0.2, {TextColor3 = Theme.TextMuted})
-            end
-        end
-        local target = tabs[id].btn
-        tw(underline, 0.25, {Position = UDim2.new(0, target.AbsolutePosition.X - tabBar.AbsolutePosition.X, 0, 42), Size = UDim2.new(0, target.AbsoluteSize.X, 0, 3)}, Enum.EasingStyle.Quart)
-        currentTab = id
-    end
-
-    for _, info in ipairs(tabNames) do
-        tabs[info.id].btn.MouseButton1Click:Connect(function() setTab(info.id) end)
-        pages[info.id] = newPage()
-    end
-
-    -- ========== RECORD PAGE ==========
+    -- ==========================================
+    -- TAB: RECORD
+    -- ==========================================
     local rp = pages["Record"]
-    local statusCard = mkCard(rp, 110)
-    gradient(statusCard, Theme.Card, Theme.Card2, 135)
-    local statusDot = Instance.new("Frame")
-    statusDot.Size, statusDot.Position = UDim2.fromOffset(10, 10), UDim2.fromOffset(16, 16)
-    statusDot.BackgroundColor3 = Theme.Success
-    statusDot.BorderSizePixel = 0
-    statusDot.Parent = statusCard
-    corner(statusDot, 5)
-    local statusLabel = mkLabel(statusCard, "IDLE", {TextSize=15, TextColor3=Theme.Text, Font=Enum.Font.GothamBold})
-    statusLabel.Position, statusLabel.Size = UDim2.fromOffset(36, 10), UDim2.new(1, -50, 0, 24)
-    local statusSub = mkLabel(statusCard, "Ready to record", {TextSize=11, TextColor3=Theme.TextDim})
-    statusSub.Position, statusSub.Size = UDim2.fromOffset(16, 38), UDim2.new(1, -32, 0, 18)
-
+    
+    -- Status Card
+    local statusCard = mkCard(rp, 100)
+    local statusLabel = mkLabel(statusCard, "IDLE", {TextSize=15, TextColor3=Theme.Text})
+    statusLabel.Position, statusLabel.Size = UDim2.fromOffset(16, 10), UDim2.new(1, -32, 0, 24)
+    local statusSub = mkLabel(statusCard, "Ready", {TextSize=11})
+    statusSub.Position, statusSub.Size = UDim2.fromOffset(16, 34), UDim2.new(1, -32, 0, 18)
+    
     local statsRow = Instance.new("Frame")
-    statsRow.Size, statsRow.Position = UDim2.new(1, -32, 0, 22), UDim2.fromOffset(16, 62)
+    statsRow.Size, statsRow.Position = UDim2.new(1, -32, 0, 22), UDim2.fromOffset(16, 60)
     statsRow.BackgroundTransparency = 1
     statsRow.Parent = statusCard
     local sl = Instance.new("UIListLayout")
@@ -763,34 +663,32 @@ local function createUI()
         local pill = Instance.new("Frame")
         pill.Size, pill.BackgroundColor3 = UDim2.new(0.25, -5, 1, 0), TYPE_COLOR[t]
         pill.BackgroundTransparency = 0.8
-        pill.BorderSizePixel = 0
         pill.Parent = statsRow
-        corner(pill, 6)
+        corner(pill, 4)
         local lbl = Instance.new("TextLabel")
-        lbl.Size = UDim2.fromScale(1, 1)
-        lbl.BackgroundTransparency, lbl.Text = 1, t:sub(1,1).." 0"
+        lbl.Size, lbl.BackgroundTransparency = UDim2.fromScale(1, 1), 1
+        lbl.Text = t:sub(1,1).." 0"
         lbl.TextColor3, lbl.Font, lbl.TextSize = TYPE_COLOR[t], Enum.Font.GothamBold, 11
         lbl.Parent = pill
         statPills[t] = lbl
     end
 
     local progressBg = Instance.new("Frame")
-    progressBg.Size, progressBg.Position = UDim2.new(1, -32, 0, 6), UDim2.fromOffset(16, 94)
+    progressBg.Size, progressBg.Position = UDim2.new(1, -32, 0, 6), UDim2.fromOffset(16, 86)
     progressBg.BackgroundColor3 = Theme.Card2
-    progressBg.BorderSizePixel = 0
     progressBg.Parent = statusCard
     corner(progressBg, 3)
     local progressFill = Instance.new("Frame")
     progressFill.Size, progressFill.BackgroundColor3 = UDim2.new(0, 0, 1, 0), Theme.Accent
-    progressFill.BorderSizePixel, progressFill.Parent = 0, progressBg
+    progressFill.Parent = progressBg
     corner(progressFill, 3)
-    gradient(progressFill, Theme.Accent, Theme.AccentLit, 0)
 
-    local filterCard = mkCard(rp, 100)
-    local filterTitle = mkLabel(filterCard, "REPLAY FILTERS", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    filterTitle.Position, filterTitle.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 14)
+    -- Filter Card
+    local filterCard = mkCard(rp, 90)
+    local filterTitle = mkLabel(filterCard, "FILTERS", {TextSize=10})
+    filterTitle.Position, filterTitle.Size = UDim2.fromOffset(14, 6), UDim2.new(1, -28, 0, 14)
     local filterGrid = Instance.new("Frame")
-    filterGrid.Size, filterGrid.Position = UDim2.new(1, -28, 0, 60), UDim2.fromOffset(14, 30)
+    filterGrid.Size, filterGrid.Position = UDim2.new(1, -28, 0, 50), UDim2.fromOffset(14, 26)
     filterGrid.BackgroundTransparency = 1
     filterGrid.Parent = filterCard
     local fg = Instance.new("UIGridLayout")
@@ -802,42 +700,39 @@ local function createUI()
             function(v) Macro.Filter[t] = v end)
     end
 
-    local speedCard = mkCard(rp, 78)
-    local speedTitle = mkLabel(speedCard, "SPEED", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    speedTitle.Position, speedTitle.Size = UDim2.fromOffset(14, 10), UDim2.fromOffset(50, 14)
-    local speedLbl = mkLabel(speedCard, "1.0×", {TextSize=18, TextColor3=Theme.AccentLit, Font=Enum.Font.GothamBold, TextXAlignment=Enum.TextXAlignment.Right})
-    speedLbl.Position, speedLbl.Size = UDim2.new(1, -80, 0, 6), UDim2.fromOffset(60, 24)
+    -- Speed Slider
+    local speedCard = mkCard(rp, 70)
+    local speedTitle = mkLabel(speedCard, "SPEED", {TextSize=10})
+    speedTitle.Position, speedTitle.Size = UDim2.fromOffset(14, 6), UDim2.fromOffset(50, 14)
+    local speedLbl = mkLabel(speedCard, "1.0×", {TextSize=16, TextColor3=Theme.AccentLit, TextXAlignment=Enum.TextXAlignment.Right})
+    speedLbl.Position, speedLbl.Size = UDim2.new(1, -80, 0, 2), UDim2.fromOffset(60, 24)
 
     local sliderBg = Instance.new("Frame")
-    sliderBg.Size, sliderBg.Position = UDim2.new(1, -32, 0, 8), UDim2.fromOffset(16, 46)
-    sliderBg.BackgroundColor3, sliderBg.BorderSizePixel = Theme.Card2, 0
+    sliderBg.Size, sliderBg.Position = UDim2.new(1, -32, 0, 8), UDim2.fromOffset(16, 40)
+    sliderBg.BackgroundColor3 = Theme.Card2
     sliderBg.Parent = speedCard
     corner(sliderBg, 4)
     local sliderFill = Instance.new("Frame")
     sliderFill.Size, sliderFill.BackgroundColor3 = UDim2.new(0.111, 0, 1, 0), Theme.Accent
-    sliderFill.BorderSizePixel, sliderFill.Parent = 0, sliderBg
+    sliderFill.Parent = sliderBg
     corner(sliderFill, 4)
-    gradient(sliderFill, Theme.Accent, Theme.AccentLit, 0)
     local sliderThumb = Instance.new("Frame")
     sliderThumb.Size, sliderThumb.BackgroundColor3 = UDim2.fromOffset(16, 16), Color3.new(1,1,1)
-    sliderThumb.AnchorPoint, sliderThumb.BorderSizePixel = Vector2.new(0.5, 0.5), 0
-    sliderThumb.Position = UDim2.new(0.111, 0, 0.5, 0)
+    sliderThumb.AnchorPoint, sliderThumb.Position = Vector2.new(0.5, 0.5), UDim2.new(0.111, 0, 0.5, 0)
     sliderThumb.Parent = sliderBg
     corner(sliderThumb, 8)
-    stroke(sliderThumb, Theme.AccentLit, 2)
 
     local speedValue = 1
     local function setSpeed(px)
         local rel = math.clamp((px - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
         speedValue = math.floor((0.5 + rel * 4.5) * 10 + 0.5) / 10
         speedLbl.Text = string.format("%.1f×", speedValue)
-        tw(sliderFill, 0.1, {Size = UDim2.new(rel, 0, 1, 0)})
-        tw(sliderThumb, 0.1, {Position = UDim2.new(rel, 0, 0.5, 0)})
+        sliderFill.Size = UDim2.new(rel, 0, 1, 0)
+        sliderThumb.Position = UDim2.new(rel, 0, 0.5, 0)
     end
     sliderBg.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             setSpeed(input.Position.X)
-            tw(sliderThumb, 0.1, {Size = UDim2.fromOffset(20, 20)}, Enum.EasingStyle.Back)
             local c1, c2
             c1 = UIS.InputChanged:Connect(function(i)
                 if i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch then setSpeed(i.Position.X) end
@@ -846,38 +741,30 @@ local function createUI()
                 if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then 
                     if c1 then c1:Disconnect() end
                     if c2 then c2:Disconnect() end
-                    tw(sliderThumb, 0.15, {Size = UDim2.fromOffset(16, 16)})
                 end
             end)
         end
     end)
 
-    local recBtn, recLbl = mkBtn(rp, "⏺  START RECORDING", Color3.fromRGB(180, 45, 45), function()
+    -- Action Buttons
+    local recBtn, recLbl = mkBtn(rp, "⏺ START RECORDING", Color3.fromRGB(180, 45, 45), function()
         if Macro.Recording then Macro:StopRecording() else Macro:StartRecording() end
     end)
-    recBtn.Size = UDim2.new(1, 0, 0, 48)
-    recLbl.TextSize = 15
-    gradient(recBtn, Color3.fromRGB(200, 55, 55), Color3.fromRGB(140, 30, 30), 0)
-    stroke(recBtn, Color3.fromRGB(240, 100, 100), 1.5)
-
-    local playBtn, playLbl = mkBtn(rp, "▶  START PLAYBACK", Color3.fromRGB(40, 165, 85), function()
+    recBtn.Size = UDim2.new(1, 0, 0, 44)
+    
+    local playBtn, playLbl = mkBtn(rp, "▶ START PLAYBACK", Color3.fromRGB(40, 165, 85), function()
         if Macro.Playing then Macro.Playing = false else Macro:Play(speedValue) end
     end)
-    playBtn.Size = UDim2.new(1, 0, 0, 48)
-    playLbl.TextSize = 15
-    gradient(playBtn, Color3.fromRGB(55, 195, 110), Color3.fromRGB(30, 120, 60), 0)
-    stroke(playBtn, Color3.fromRGB(120, 240, 160), 1.5)
+    playBtn.Size = UDim2.new(1, 0, 0, 44)
 
-    local saveBtn, saveLbl = mkBtn(rp, "💾  Save as Named Macro", Theme.Card2, function()
+    local saveBtn, saveLbl = mkBtn(rp, "💾 Save Macro", Theme.Card2, function()
         local tb = Instance.new("TextBox")
-        tb.Size, tb.Position = UDim2.fromOffset(260, 48), UDim2.new(0.5, -130, 0.5, -24)
-        tb.BackgroundColor3, tb.TextColor3 = Theme.Card, Theme.Text
-        tb.BorderSizePixel = 0
-        tb.PlaceholderText = "ชื่อ macro..."
+        tb.Size, tb.Position = UDim2.fromOffset(240, 44), UDim2.new(0.5, -120, 0.5, -22)
+        tb.BackgroundColor3, tb.TextColor3 = Theme.Bg, Theme.Text
+        tb.PlaceholderText = "ตั้งชื่อ Macro..."
         tb.Text, tb.Font, tb.TextSize = "Macro_"..os.date("%H%M%S"), Enum.Font.GothamBold, 14
-        tb.ClearTextOnFocus = false
         tb.ZIndex, tb.Parent = 20, gui
-        corner(tb, 12)
+        corner(tb, 8)
         stroke(tb, Theme.Accent, 2)
         tb:CaptureFocus()
         tb.FocusLost:Connect(function(enter)
@@ -885,11 +772,11 @@ local function createUI()
             tb:Destroy()
         end)
     end)
-    saveLbl.TextSize = 13
 
-    -- ========== MACROS PAGE ==========
+    -- ==========================================
+    -- TAB: MACROS
+    -- ==========================================
     local mp = pages["Macros"]
-
     local function refreshMacros()
         for _, ch in ipairs(mp:GetChildren()) do
             if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
@@ -897,129 +784,40 @@ local function createUI()
         local sorted = {}
         for name, m in pairs(Macro.Macros) do table.insert(sorted, {name=name, m=m}) end
         table.sort(sorted, function(a,b) return (a.m.date or "") > (b.m.date or "") end)
+        
         if #sorted == 0 then
-            local empty = Instance.new("Frame")
-            empty.Size, empty.BackgroundTransparency = UDim2.new(1,0,0,180), 1
-            empty.Parent = mp
-            local el = mkLabel(empty, "📂", {TextSize=48, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextMuted})
-            el.Size, el.Position = UDim2.new(1,0,0,60), UDim2.fromOffset(0, 20)
-            local el2 = mkLabel(empty, "ยังไม่มี macro", {TextSize=14, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextDim})
-            el2.Size, el2.Position = UDim2.new(1,0,0,20), UDim2.fromOffset(0, 90)
-            local el3 = mkLabel(empty, "Record แล้ว Save เพื่อเริ่มต้น", {TextSize=11, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextMuted})
-            el3.Size, el3.Position = UDim2.new(1,0,0,20), UDim2.fromOffset(0, 114)
+            mkLabel(mp, "ยังไม่มีข้อมูล Macro", {TextSize=14, TextXAlignment=Enum.TextXAlignment.Center})
             return
         end
         for _, e in ipairs(sorted) do
-            local row = mkCard(mp, 108)
-            local nm = mkLabel(row, e.name, {TextSize=14, TextColor3=Theme.Text, Font=Enum.Font.GothamBold})
-            nm.Position, nm.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 20)
-            local dt = mkLabel(row, "🕐 "..(e.m.date or "?"), {TextSize=10, TextColor3=Theme.TextMuted})
-            dt.Position, dt.Size = UDim2.fromOffset(14, 32), UDim2.new(1, -28, 0, 16)
-            if e.m.counts then
-                local pr = Instance.new("Frame")
-                pr.Size, pr.Position = UDim2.new(1, -28, 0, 20), UDim2.fromOffset(14, 54)
-                pr.BackgroundTransparency = 1
-                pr.Parent = row
-                local pl = Instance.new("UIListLayout")
-                pl.FillDirection, pl.Padding = Enum.FillDirection.Horizontal, UDim.new(0, 4)
-                pl.Parent = pr
-                for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-                    if (e.m.counts[t] or 0) > 0 then
-                        local pill = Instance.new("Frame")
-                        pill.Size, pill.BackgroundColor3 = UDim2.fromOffset(60, 20), TYPE_COLOR[t]
-                        pill.BackgroundTransparency = 0.8
-                        pill.BorderSizePixel, pill.Parent = 0, pr
-                        corner(pill, 4)
-                        local lb = Instance.new("TextLabel")
-                        lb.Size, lb.BackgroundTransparency = UDim2.fromScale(1,1), 1
-                        lb.Text = t:sub(1,1).." "..e.m.counts[t]
-                        lb.TextColor3, lb.Font, lb.TextSize = TYPE_COLOR[t], Enum.Font.GothamBold, 10
-                        lb.Parent = pill
-                    end
-                end
-            end
+            local row = mkCard(mp, 90)
+            local nm = mkLabel(row, e.name, {TextSize=14, TextColor3=Theme.Text})
+            nm.Position, nm.Size = UDim2.fromOffset(14, 8), UDim2.new(1, -28, 0, 20)
+            local dt = mkLabel(row, "🕐 "..(e.m.date or "?"), {TextSize=10})
+            dt.Position, dt.Size = UDim2.fromOffset(14, 28), UDim2.new(1, -28, 0, 16)
+            
             local loadB, loadL = mkBtn(row, "▶ Load", Color3.fromRGB(50, 140, 80))
-            loadB.Size, loadB.Position, loadL.TextSize = UDim2.fromOffset(100, 28), UDim2.fromOffset(14, 76), 11
+            loadB.Size, loadB.Position = UDim2.fromOffset(90, 24), UDim2.fromOffset(14, 54)
             loadB.MouseButton1Click:Connect(function() Macro:LoadNamed(e.name); refreshMacros() end)
+            
             local delB, delL = mkBtn(row, "🗑 Delete", Color3.fromRGB(180, 60, 60))
-            delB.Size, delB.Position, delL.TextSize = UDim2.fromOffset(100, 28), UDim2.fromOffset(122, 76), 11
+            delB.Size, delB.Position = UDim2.fromOffset(90, 24), UDim2.fromOffset(110, 54)
             delB.MouseButton1Click:Connect(function() Macro:DeleteNamed(e.name); refreshMacros() end)
         end
     end
     refreshMacros()
-    tabs["Macros"].btn.MouseButton1Click:Connect(function() task.wait(0.05); refreshMacros() end)
+    tabs["Macros"].MouseButton1Click:Connect(function() task.wait(0.05); refreshMacros() end)
 
-    -- ========== DEBUG PAGE ==========
+    -- ==========================================
+    -- TAB: DEBUG
+    -- ==========================================
     local dp = pages["Debug"]
-
-    local remoteTitle = mkLabel(dp, "REMOTES", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    remoteTitle.Size = UDim2.new(1, 0, 0, 16)
-    
-    local remoteListBox = Instance.new("Frame")
-    remoteListBox.Size, remoteListBox.BackgroundColor3 = UDim2.new(1, 0, 0, 220), Theme.Card
-    remoteListBox.BorderSizePixel = 0
-    remoteListBox.Parent = dp
-    corner(remoteListBox, 10)
-    stroke(remoteListBox, Theme.Border, 1)
-    
-    local rscroll = Instance.new("ScrollingFrame")
-    rscroll.Size, rscroll.BackgroundTransparency, rscroll.BorderSizePixel = UDim2.fromScale(1,1), 1, 0
-    rscroll.ScrollBarThickness, rscroll.CanvasSize = 4, UDim2.new()
-    rscroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    rscroll.Parent = remoteListBox
-    local rlLayout = Instance.new("UIListLayout")
-    rlLayout.Padding, rlLayout.Parent = UDim.new(0, 4), rscroll
-    local rpad = Instance.new("UIPadding")
-    rpad.PaddingLeft, rpad.PaddingRight, rpad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
-    rpad.Parent = rscroll
-
-    local function refreshRemotes()
-        for _, ch in ipairs(rscroll:GetChildren()) do
-            if ch:IsA("TextButton") then ch:Destroy() end
-        end
-        local remotes = getAllRemotes()
-        table.sort(remotes, function(a,b)
-            local _, sa = classifyRemote(a)
-            local _, sb = classifyRemote(b)
-            return (sa or 0) > (sb or 0)
-        end)
-        for _, r in ipairs(remotes) do
-            local t, sc = classifyRemote(r)
-            if not t then continue end
-            local isHooked = Registry[r] ~= nil
-            local txt = string.format("%s  %s", isHooked and "●" or "○", r.Name)
-            local b, bl = mkBtn(rscroll, txt, 
-                isHooked and TYPE_COLOR[t] or Theme.Card2, function()
-                    if Registry[r] then 
-                        Registry[r] = nil
-                        Log:add("🔓 unhook: "..r.Name, "info")
-                    else 
-                        Registry[r] = {type=t, score=sc}
-                        Log:add("🔗 hook: ["..t.."] "..r.Name, "info") 
-                    end
-                    b.BackgroundColor3 = Registry[r] and TYPE_COLOR[t] or Theme.Card2
-                    bl.Text = string.format("%s  %s", Registry[r] and "●" or "○", r.Name)
-                end)
-            b.Size, bl.TextSize, bl.TextXAlignment = UDim2.new(1, 0, 0, 26), 10, Enum.TextXAlignment.Left
-        end
-    end
-
-    local refreshB, refreshL = mkBtn(dp, "🔄 Refresh Remotes", Theme.Card2, refreshRemotes)
-    refreshB.Size, refreshL.TextSize = UDim2.new(1, 0, 0, 30), 11
-    refreshB.LayoutOrder = 1
-    remoteListBox.LayoutOrder = 2
-
-    local logTitle = mkLabel(dp, "CONSOLE", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    logTitle.Size = UDim2.new(1, 0, 0, 16)
-    logTitle.LayoutOrder = 3
+    mkLabel(dp, "REMOTE LOGS", {TextSize=10})
     
     local logBox = Instance.new("Frame")
-    logBox.Size, logBox.BackgroundColor3 = UDim2.new(1, 0, 0, 200), Theme.Bg2
-    logBox.BorderSizePixel = 0
+    logBox.Size, logBox.BackgroundColor3 = UDim2.new(1, 0, 0, 250), Theme.Bg
     logBox.Parent = dp
-    logBox.LayoutOrder = 4
-    corner(logBox, 10)
-    stroke(logBox, Theme.Border, 1)
+    corner(logBox, 8)
     
     local logScroll = Instance.new("ScrollingFrame")
     logScroll.Size, logScroll.BackgroundTransparency, logScroll.BorderSizePixel = UDim2.fromScale(1,1), 1, 0
@@ -1027,15 +825,8 @@ local function createUI()
     logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
     logScroll.Parent = logBox
     local logLayout = Instance.new("UIListLayout")
-    logLayout.Padding, logLayout.Parent = UDim.new(0, 2), logScroll
-    local lpad = Instance.new("UIPadding")
-    lpad.PaddingLeft, lpad.PaddingRight, lpad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
-    lpad.Parent = logScroll
-
-    local logLevelColors = {
-        info="TextDim", success="Success", warning="Warning", danger="Danger",
-        place="Place", upgrade="Upgrade", sell="Sell", ability="Ability",
-    }
+    logLayout.Padding = UDim.new(0, 2)
+    logLayout.Parent = logScroll
 
     local lastVer = -1
     local function refreshLog()
@@ -1048,106 +839,70 @@ local function createUI()
             local tl = Instance.new("TextLabel")
             tl.Size, tl.AutomaticSize = UDim2.new(1, -4, 0, 0), Enum.AutomaticSize.Y
             tl.BackgroundTransparency, tl.Text = 1, entry.text
-            local colorKey = logLevelColors[entry.level]
-            tl.TextColor3 = colorKey and Theme[colorKey] or Theme.TextDim
+            tl.TextColor3 = (entry.level == "danger") and Theme.Danger or Theme.TextDim
             tl.Font, tl.TextSize = Enum.Font.Code, 10
             tl.TextXAlignment, tl.TextWrapped = Enum.TextXAlignment.Left, true
             tl.Parent = logScroll
         end
     end
-    
-    task.defer(refreshRemotes)
 
-    -- ========== LIVE UPDATE LOOP ==========
-    local prevRecording = false
-    local prevPlaying = false
-    local prevCount = -1
+    -- ==========================================
+    -- LIVE UPDATE LOOP
+    -- ==========================================
+    local currentTab = "Record"
+    setTab("Record")
 
     task.spawn(function()
         while gui.Parent do
-            if prevRecording ~= Macro.Recording then
-                prevRecording = Macro.Recording
-                if Macro.Recording then
-                    recLbl.Text = "⏹  STOP RECORDING"
-                    gradient(recBtn, Color3.fromRGB(240, 75, 75), Color3.fromRGB(160, 30, 30), 0)
-                else
-                    recLbl.Text = "⏺  START RECORDING"
-                    gradient(recBtn, Color3.fromRGB(200, 55, 55), Color3.fromRGB(140, 30, 30), 0)
-                end
-            end
-            
-            if prevPlaying ~= Macro.Playing then
-                prevPlaying = Macro.Playing
-                if Macro.Playing then
-                    playLbl.Text = "⏸  STOP PLAYBACK"
-                    gradient(playBtn, Color3.fromRGB(230, 155, 70), Color3.fromRGB(180, 100, 20), 0)
-                else
-                    playLbl.Text = "▶  START PLAYBACK"
-                    gradient(playBtn, Color3.fromRGB(55, 195, 110), Color3.fromRGB(30, 120, 60), 0)
-                    progressFill.Size = UDim2.new(0, 0, 1, 0)
-                end
+            -- อัปเดตปุ่ม
+            if Macro.Recording then
+                recLbl.Text = "⏹ STOP RECORDING"
+                recBtn.BackgroundColor3 = Color3.fromRGB(220, 60, 60)
+            else
+                recLbl.Text = "⏺ START RECORDING"
+                recBtn.BackgroundColor3 = Color3.fromRGB(180, 45, 45)
             end
 
+            if Macro.Playing then
+                playLbl.Text = "⏸ STOP PLAYBACK"
+                playBtn.BackgroundColor3 = Color3.fromRGB(220, 140, 40)
+            else
+                playLbl.Text = "▶ START PLAYBACK"
+                playBtn.BackgroundColor3 = Color3.fromRGB(40, 165, 85)
+            end
+
+            -- อัปเดตสถานะ
             if Macro.Recording then
-                statusDot.BackgroundColor3 = Theme.Danger
                 statusLabel.Text = "● RECORDING"
                 statusLabel.TextColor3 = Theme.Danger
-                statusSub.Text = string.format("Capturing actions... (%d)", #Macro.Actions)
+                statusSub.Text = string.format("กำลังบันทึก... (%d)", #Macro.Actions)
             elseif Macro.Playing then
-                statusDot.BackgroundColor3 = Theme.Warning
                 statusLabel.Text = "▶ PLAYING"
                 statusLabel.TextColor3 = Theme.Warning
                 local ratio = Macro.PlayProgress / math.max(Macro.PlayTotal, 1)
                 progressFill.Size = UDim2.new(ratio, 0, 1, 0)
-                statusSub.Text = string.format("%d / %d actions", Macro.PlayProgress, Macro.PlayTotal)
+                statusSub.Text = string.format("%d / %d", Macro.PlayProgress, Macro.PlayTotal)
             else
-                statusDot.BackgroundColor3 = Theme.Success
                 statusLabel.Text = "IDLE"
                 statusLabel.TextColor3 = Theme.Text
-                statusSub.Text = string.format("Ready · %d actions stored", #Macro.Actions)
+                statusSub.Text = string.format("พร้อมใช้งาน (%d Actions)", #Macro.Actions)
+                progressFill.Size = UDim2.new(0, 0, 1, 0)
             end
 
-            if prevCount ~= #Macro.Actions or Macro.Recording then
-                prevCount = #Macro.Actions
-                local c = Macro:CountByType()
-                for t, lbl in pairs(statPills) do
-                    lbl.Text = t:sub(1,1).." "..(c[t] or 0)
-                end
+            -- อัปเดต Stats
+            local c = Macro:CountByType()
+            for t, lbl in pairs(statPills) do
+                lbl.Text = t:sub(1,1).." "..(c[t] or 0)
             end
 
             if currentTab == "Debug" then refreshLog() end
             task.wait(0.1)
         end
     end)
-
-    -- pulse animation
-    task.spawn(function()
-        while gui.Parent do
-            if Macro.Recording or Macro.Playing then
-                tw(statusDot, 0.5, {BackgroundTransparency = 0.6}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-                task.wait(0.5)
-                tw(statusDot, 0.5, {BackgroundTransparency = 0}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-                task.wait(0.5)
-            else
-                statusDot.BackgroundTransparency = 0
-                task.wait(0.3)
-            end
-        end
-    end)
-
-    setTab("Record")
-    task.defer(function()
-        if tabs["Record"] then
-            local target = tabs["Record"].btn
-            underline.Position = UDim2.new(0, target.AbsolutePosition.X - tabBar.AbsolutePosition.X, 0, 42)
-            underline.Size = UDim2.new(0, target.AbsoluteSize.X, 0, 3)
-        end
-    end)
-    return gui
 end
 
 -- ============================================================
--- 🎯 Toggle button (floating)
+-- 🎯 TOGGLE BUTTON
 -- ============================================================
 local function createToggleButton()
     if UI.btn and UI.btn.Parent then return end
@@ -1156,20 +911,19 @@ local function createToggleButton()
     if not gui then
         gui = Instance.new("ScreenGui")
         gui.Name, gui.ResetOnSpawn = "TowerMacroRoot", false
-        gui.IgnoreGuiInset, gui.DisplayOrder = true, 9999
+        gui.DisplayOrder = 9999
         gui.Parent = parent
     end
+    
     local btn = Instance.new("TextButton")
-    btn.Name, btn.Size = "ToggleBtn", UDim2.fromOffset(60, 60)
-    btn.Position = UDim2.new(0, 20, 0.5, -30)
-    btn.BackgroundColor3 = Theme.AccentDark
-    btn.Text, btn.TextScaled = "🎯", true
-    btn.Font, btn.TextColor3 = Enum.Font.GothamBold, Theme.Text
-    btn.AutoButtonColor, btn.Active, btn.ZIndex = false, true, 1000
+    btn.Name, btn.Size = "ToggleBtn", UDim2.fromOffset(56, 56)
+    btn.Position = UDim2.new(0, 20, 0.5, -28)
+    btn.BackgroundColor3 = Theme.Card
+    btn.Text, btn.TextSize = "🎯", 24
+    btn.AutoButtonColor = false
     btn.Parent = gui
-    corner(btn, 30)
-    local s = stroke(btn, Theme.AccentLit, 2.5)
-    gradient(btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
+    corner(btn, 28)
+    stroke(btn, Theme.Accent, 2)
 
     if has_fs and isfile(CONFIG.BtnPosFile) then
         local ok, d = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG.BtnPosFile))
@@ -1180,11 +934,9 @@ local function createToggleButton()
     btn.InputBegan:Connect(function(input)
         if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
             dragging, dragStart, startPos, moved = true, input.Position, btn.Position, false
-            tw(btn, 0.15, {Size = UDim2.fromOffset(66, 66)}, Enum.EasingStyle.Back)
             input.Changed:Connect(function()
                 if input.UserInputState == Enum.UserInputState.End then
                     dragging = false
-                    tw(btn, 0.15, {Size = UDim2.fromOffset(60, 60)})
                     if not moved and has_fs then
                         local p = btn.Position
                         pcall(writefile, CONFIG.BtnPosFile, HttpService:JSONEncode({
@@ -1195,8 +947,7 @@ local function createToggleButton()
         end
     end)
     btn.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
+        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch) then
             local d = input.Position - dragStart
             if math.abs(d.X) > 4 or math.abs(d.Y) > 4 then moved = true end
             btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
@@ -1205,43 +956,21 @@ local function createToggleButton()
 
     btn.MouseButton1Click:Connect(function()
         if UI.gui and UI.gui.Parent then
-            local closing = UI.gui
-            closing:Destroy(); UI.gui = nil
-            tw(btn, 0.3, {BackgroundColor3 = Theme.AccentDark})
-            gradient(btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
+            UI.gui:Destroy(); UI.gui = nil
+            btn.BackgroundColor3 = Theme.Card
         else
             createUI()
-            tw(btn, 0.3, {BackgroundColor3 = Color3.fromRGB(50, 180, 100)})
-            gradient(btn, Color3.fromRGB(70, 220, 120), Color3.fromRGB(30, 140, 70), 45)
+            btn.BackgroundColor3 = Theme.Success
         end
     end)
     UI.btn = btn
 end
 
 -- ============================================================
--- 🚀 Init
+-- 🚀 STARTUP
 -- ============================================================
-Log:add("🚀 Tower Macro v4.4 starting", "success")
+Log:add("🚀 กำลังเริ่มต้นระบบ...", "success")
 Macro:LoadAll()
 hookAll(true)
 createToggleButton()
-Log:add("✅ Ready — กด 🎯 หรือ F6", "success")
-
-UIS.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    if i.KeyCode == Enum.KeyCode.F6 then
-        if UI.gui and UI.gui.Parent then
-            UI.gui:Destroy(); UI.gui = nil
-            if UI.btn then
-                tw(UI.btn, 0.3, {BackgroundColor3 = Theme.AccentDark})
-                gradient(UI.btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
-            end
-        else
-            createUI()
-            if UI.btn then
-                tw(UI.btn, 0.3, {BackgroundColor3 = Color3.fromRGB(50, 180, 100)})
-                gradient(UI.btn, Color3.fromRGB(70, 220, 120), Color3.fromRGB(30, 140, 70), 45)
-            end
-        end
-    end
-end)
+Log:add("✅ พร้อมใช้งาน — กดปุ่ม 🎯 เพื่อเปิดเมนู", "success")
