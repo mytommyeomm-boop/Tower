@@ -31,7 +31,7 @@ local CFG = {
 	FontScale      = 1.0,
 	ScaleCoreGui   = true,
 	DimLevel       = 0.6,
-	LoadBudget     = 0.004,
+	LoadBudget     = 0.003,
 	WatchBudget    = 0.0015,
 	RescanEvery    = 300,
 	StripTextures  = true,
@@ -46,7 +46,7 @@ local ON = {
 	Clay = true, Boost = true, Font = true, Stretch = true,
 	NoShadow = true, Dim = false, NoFog = true, Sky = false,
 }
-local MODE = { VFX = "clay", FPS = 6 }
+local MODE = { VFX = "hide", FPS = 1 }
 
 local Players         = game:GetService("Players")
 local RunService      = game:GetService("RunService")
@@ -527,7 +527,6 @@ local function boostEnv(on)
 		pcall(function() r = settings().Rendering end)
 		if r then
 			envSet(envBoost, r, "QualityLevel", Enum.QualityLevel.Level01)
-			envSet(envBoost, r, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level04)
 		end
 		envSet(envBoost, Lighting, "EnvironmentSpecularScale", 0)
 		envSet(envBoost, Lighting, "Technology", Enum.Technology.Compatibility, true)
@@ -669,7 +668,7 @@ local function dimApply(on)
 	end
 end
 
-local FPSLIST = { "OFF", 60, 90, 120, 144, "MAX" }
+local FPSLIST = { "OFF", 60, 90, 120, "MAX" }
 local envFps = {}
 local fpsTouched = false
 local function fpsCapValue()
@@ -689,12 +688,7 @@ local function fpsApply()
 	fpsTouched = true
 	if setfpscap then pcall(setfpscap, cap) end
 	pcall(function()
-		local r = settings().Rendering
-		envSet(envFps, r, "EnableFRM", false)
-		envSet(envFps, r, "FrameRateManager", Enum.FramerateManager.Off)
-	end)
-	pcall(function()
-		envSet(envFps, UserSettings():GetService("UserGameSettings"), "FramerateCap", cap == 0 and 1000 or cap)
+		envSet(envFps, UserSettings():GetService("UserGameSettings"), "FramerateCap", cap == 0 and 240 or cap)
 	end)
 end
 local function fpsKeep()
@@ -800,7 +794,7 @@ local function step(budget)
 				local inst = list[i]
 				i += 1
 				pcall(fn, inst)
-				if i % 24 == 0 and os.clock() - t0 > budget then timeout = true break end
+				if i % 8 == 0 and os.clock() - t0 > budget then timeout = true break end
 			end
 			j.i = i
 			if timeout then return end
@@ -816,7 +810,7 @@ local function step(budget)
 		ph += 1
 		if inst and inst.Parent then pcall(procAll, inst) end
 		c += 1
-		if c % 24 == 0 and os.clock() - t0 > budget then return end
+		if c % 8 == 0 and os.clock() - t0 > budget then return end
 	end
 	ph, pt = 1, 0
 end
