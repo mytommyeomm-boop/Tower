@@ -40,11 +40,13 @@ local CFG = {
 	Saturation     = 1.12,
 	SkyColor       = Color3.fromRGB(150, 205, 255),
 	SkyDensity     = 0.3,
-	VFXRateCap     = 8,
+	VFXRateCap     = 8, 
+	LiteRateCap    = 30,
+	LiteQuality    = 5,
 }
 local ON = {
 	Clay = true, Boost = true, Font = true, Stretch = true,
-	NoShadow = true, Dim = false, NoFog = true, Sky = false,
+	NoShadow = true, Dim = false, NoFog = true, Sky = false, Lite = false,
 }
 local MODE = { VFX = "hide", FPS = 1 }
 
@@ -289,7 +291,7 @@ local function loadFont()
 end
 
 local orig = {
-	clay = weak(), boost = weak(), font = weak(), fsize = weak(),
+	clay = weak(), boost = weak(), rate = weak(), post = weak(), font = weak(), fsize = weak(),
 	shadow = weak(), dim = weak(), fx = weak(),
 }
 local tinted, fxDone, sized, dimmed = weak(), weak(), weak(), weak()
@@ -324,6 +326,7 @@ local function flatSeq(cs)
 	return ColorSequence.new(tint(kp[math.max(1, math.ceil(#kp / 2))].Value))
 end
 
+local LITEFX = { BloomEffect = true, BlurEffect = true, SunRaysEffect = true, DepthOfFieldEffect = true }
 local FX = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true }
 local kindCache = {}
 local function kindOf(inst)
@@ -449,13 +452,19 @@ local function procAll(inst)
 		elseif MODE.VFX == "clay" then
 			if clayFX(inst, cn) then ch = true end
 		end
-		if ON.Boost and cn == "ParticleEmitter" and inst.Rate > CFG.VFXRateCap then
-			save("boost", inst, "Rate", inst.Rate)
-			inst.Rate = CFG.VFXRateCap ch = true
+		local cap = (ON.Boost and CFG.VFXRateCap) or (ON.Lite and CFG.LiteRateCap) or nil
+		if cap and cn == "ParticleEmitter" then
+			local o = orig.rate[inst]
+			local want = math.min(o and o.Rate or inst.Rate, cap)
+			if inst.Rate ~= want then
+				if not o then save("rate", inst, "Rate", inst.Rate) end
+				inst.Rate = want ch = true
+			end
 		end
 	elseif k == "hl" or k == "post" then
-		if ON.Boost and inst.Enabled then
-			save("boost", inst, "Enabled", true)
+		local want = ON.Boost or (ON.Lite and k == "post" and LITEFX[inst.ClassName])
+		if want and inst.Enabled then
+			save("post", inst, "Enabled", true)
 			inst.Enabled = false ch = true
 		end
 	elseif k == "light" then
@@ -521,28 +530,38 @@ end
 local function terrain() return workspace:FindFirstChildOfClass("Terrain") end
 
 local envBoost = {}
-local function boostEnv(on)
-	if on then
-		local r
-		pcall(function() r = settings().Rendering end)
-		if r then
+local function boostEnv()
+	envRestore(envBoost)
+	if not (ON.Boost or ON.Lite) then return end
+	local r
+	pcall(function() r = settings().Rendering end)
+	if r then
+		if ON.Boost then
 			envSet(envBoost, r, "QualityLevel", Enum.QualityLevel.Level01)
+		else
+			pcall(function()
+				local cur = r.QualityLevel
+				local want = Enum.QualityLevel[string.format("Level%02d", CFG.LiteQuality)]
+				if cur.Value ~= 0 and cur.Value > want.Value then envSet(envBoost, r, "QualityLevel", want) end
+			end)
 		end
+	end
+	local t = terrain()
+	if t then
+		envSet(envBoost, t, "WaterWaveSize", 0)
+		envSet(envBoost, t, "WaterWaveSpeed", 0)
+	end
+	for _, d in ipairs(Lighting:GetDescendants()) do
+		if d:IsA("PostEffect") and (ON.Boost or LITEFX[d.ClassName]) then envSet(envBoost, d, "Enabled", false) end
+	end
+	if ON.Boost then
 		envSet(envBoost, Lighting, "EnvironmentSpecularScale", 0)
 		envSet(envBoost, Lighting, "Technology", Enum.Technology.Compatibility, true)
 		envSet(envBoost, MaterialService, "Use2022Materials", false)
-		local t = terrain()
 		if t then
-			envSet(envBoost, t, "WaterWaveSize", 0)
-			envSet(envBoost, t, "WaterWaveSpeed", 0)
 			envSet(envBoost, t, "WaterReflectance", 0)
 			envSet(envBoost, t, "Decoration", false, true)
 		end
-		for _, d in ipairs(Lighting:GetDescendants()) do
-			if d:IsA("PostEffect") then envSet(envBoost, d, "Enabled", false) end
-		end
-	else
-		envRestore(envBoost)
 	end
 end
 
@@ -841,11 +860,12 @@ local function corner(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 6) 
 local BG, OFFC, ONC = Color3.fromRGB(28, 28, 34), Color3.fromRGB(70, 70, 80), Color3.fromRGB(90, 190, 90)
 local WHITE = Color3.new(1, 1, 1)
 local LABEL = {
-	Clay = "Clay", Boost = "Boost", Font = "Font", Stretch = "Stretch",
+	Clay = "Clay", Boost = "Max Boost", Lite = "Boost", Font = "Font", Stretch = "Stretch",
 	NoShadow = "No Shadow", Dim = "Dim Light", NoFog = "No Fog", Sky = "Clay Sky",
 }
-local ORDER = { "Clay", "Boost", "Font", "Stretch", "NoShadow", "Dim", "NoFog", "Sky" }
+local ORDER = { "Clay", "Boost", "Lite", "Font", "Stretch", "NoShadow", "Dim", "NoFog", "Sky" }
 local toggles, vfxBtn, fpsBtn = {}, nil, nil
+local handlers = {}
 local function refreshToggles()
 	for key, b in pairs(toggles) do
 		b.Text = LABEL[key] .. (ON[key] and ": ON" or ": OFF")
@@ -944,6 +964,7 @@ local function buildUI()
 			TextSize = 12, Text = key, AutoButtonColor = true }, grid)
 		corner(b, 6)
 		toggles[key] = b
+		handlers[key] = onChange
 		track(b.Activated:Connect(function()
 			ON[key] = not ON[key]
 			refreshToggles()
@@ -954,33 +975,51 @@ local function buildUI()
 	toggle("Clay", 1, function(on)
 		if on then clayEnv(true) startLoad() else clayEnv(false) restoreCat("clay") end
 	end)
+	local function boostChanged()
+		boostEnv()
+		restoreCat("post")
+		restoreCat("rate")
+		if ON.Boost or ON.Lite then kindJob("Boost", { fx = true, post = true, hl = true }) end
+	end
 	toggle("Boost", 2, function(on)
-		if on then boostEnv(true) startLoad() else boostEnv(false) restoreCat("boost") end
+		boostChanged()
+		if on then startLoad() else restoreCat("boost") end
 	end)
-	toggle("Font", 3, function(on)
+	toggle("Lite", 3, function() boostChanged() end)
+	toggle("Font", 4, function(on)
 		if on then loadFont() startLoad() else restoreCat("font") end
 	end)
-	toggle("Stretch", 4, function(on) stretch(on) end)
-	toggle("NoShadow", 5, function(on)
+	toggle("Stretch", 5, function(on) stretch(on) end)
+	toggle("NoShadow", 6, function(on)
 		lightEnv()
 		if on then kindJob("No shadow", { part = true, light = true }) else restoreCat("shadow") end
 	end)
-	toggle("Dim", 6, function(on)
+	toggle("Dim", 7, function(on)
 		dimApply(on)
 		if on then kindJob("Dim", { light = true }) else restoreCat("dim") end
 	end)
-	toggle("NoFog", 7, function() lightEnv() end)
-	toggle("Sky", 8, function() lightEnv() end)
+	toggle("NoFog", 8, function() lightEnv() end)
+	toggle("Sky", 9, function() lightEnv() end)
 
 	vfxBtn = mk("TextButton", { LayoutOrder = #ORDER + 1, BackgroundColor3 = OFFC, TextColor3 = WHITE,
 		TextSize = 12, Text = "VFX", AutoButtonColor = true }, grid)
 	corner(vfxBtn, 6)
-	track(vfxBtn.Activated:Connect(function()
-		MODE.VFX = (MODE.VFX == "clay" and "hide") or (MODE.VFX == "hide" and "off") or "clay"
+	local function setVFX(mode)
+		MODE.VFX = mode
 		refreshToggles()
 		restoreCat("fx")
-		if MODE.VFX ~= "off" then kindJob("VFX", { fx = true }) end
+		if mode ~= "off" then kindJob("VFX", { fx = true }) end
+	end
+	track(vfxBtn.Activated:Connect(function()
+		setVFX((MODE.VFX == "clay" and "hide") or (MODE.VFX == "hide" and "off") or "clay")
 	end))
+	local function setOn(key, v)
+		if ON[key] ~= v then
+			ON[key] = v
+			refreshToggles()
+			handlers[key](v)
+		end
+	end
 
 	fpsBtn = mk("TextButton", { LayoutOrder = #ORDER + 2, BackgroundColor3 = ONC, TextColor3 = WHITE,
 		TextSize = 12, Text = "Unlock", AutoButtonColor = true }, grid)
@@ -1014,7 +1053,22 @@ local function buildUI()
 		if ON.Dim then dimApply(true) applyDimObjects() end
 	end)
 
-	local row2 = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = 7 }, panel)
+	local rowP = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = 7 }, panel)
+	local function presetBtn(txt, xs, fn)
+		local pb = mk("TextButton", { Position = UDim2.new(xs, 0, 0, 0), Size = UDim2.new(0.48, 0, 1, 0),
+			BackgroundColor3 = Color3.fromRGB(60, 100, 170), TextColor3 = WHITE, TextSize = 13, Text = txt }, rowP)
+		corner(pb, 6)
+		track(pb.Activated:Connect(fn))
+	end
+	presetBtn("Normal Look", 0, function()
+		setOn("Clay", false) setOn("Boost", false) setOn("Lite", true) setOn("Sky", false)
+		if MODE.VFX ~= "off" then setVFX("off") end
+	end)
+	presetBtn("Clay Look", 0.52, function()
+		setOn("Clay", true) setOn("Boost", true) setOn("Lite", false)
+	end)
+
+	local row2 = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = 8 }, panel)
 	local function act(txt, xs, fn, col)
 		local b = mk("TextButton", { Position = UDim2.new(xs, 0, 0, 0), Size = UDim2.new(0.48, 0, 1, 0),
 			BackgroundColor3 = col, TextColor3 = WHITE, TextSize = 13, Text = txt }, row2)
@@ -1085,17 +1139,18 @@ function Unload(silent)
 	if unloading then return end
 	unloading = true
 	ON.Clay, ON.Boost, ON.Font, ON.NoShadow, ON.Dim, ON.NoFog, ON.Sky = false, false, false, false, false, false, false
+	ON.Lite = false
 	MODE.VFX = "off"
 	MODE.FPS = 1
 	fpsApply()
 	CFG.FontScale = 1
 	jobs = {}
 	stretch(false)
-	boostEnv(false)
+	boostEnv()
 	clayEnv(false)
 	dimApply(false)
 	lightEnv()
-	restoreCat("clay") restoreCat("boost") restoreCat("font") restoreCat("fsize")
+	restoreCat("clay") restoreCat("boost") restoreCat("rate") restoreCat("post") restoreCat("font") restoreCat("fsize")
 	restoreCat("shadow") restoreCat("dim") restoreCat("fx")
 	if gui then gui:Destroy() gui = nil end
 	local function finish()
@@ -1120,7 +1175,7 @@ end
 
 loadFont()
 buildUI()
-if ON.Boost then boostEnv(true) end
+boostEnv()
 if ON.Clay then clayEnv(true) end
 if ON.Stretch then stretch(true) end
 fpsApply()
@@ -1134,7 +1189,7 @@ if CoreGui then pcall(function() track(CoreGui.DescendantAdded:Connect(onAdded))
 
 track(Lighting.DescendantAdded:Connect(function(d)
 	if d.Name == OWN_SKY or d.Name == OWN_ATMO then return end
-	if ON.Boost and d:IsA("PostEffect") then pcall(function() d.Enabled = false end) end
+	if d:IsA("PostEffect") and (ON.Boost or (ON.Lite and LITEFX[d.ClassName])) then pcall(function() d.Enabled = false end) end
 	if d:IsA("Atmosphere") or d:IsA("Sky") then scheduleLight() end
 end))
 
@@ -1156,7 +1211,7 @@ track(RunService.Heartbeat:Connect(function(dt)
 	rescanT += dt
 	if rescanT >= CFG.RescanEvery and not jobs[1] and not unloading and dt < 0.03 then
 		rescanT = 0
-		if ON.Clay or ON.Boost or ON.Font or ON.NoShadow then
+		if ON.Clay or ON.Boost or ON.Lite or ON.Font or ON.NoShadow then
 			addJob("Rescan", nil, workspace:GetDescendants(), procAll)
 		end
 	end
