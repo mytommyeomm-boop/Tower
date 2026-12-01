@@ -1,1276 +1,1142 @@
---[[ ============================================================
-     TOWER MACRO v4.3  —  Auto-Minimize & Safe Hook
-     - แก้ปัญหา UI บังหน้าจอตอนกด Record
-     - ใช้ Non-Blocking Hook (ไม่ทำให้เกมหน่วง/วางตัวไม่ได้)
-     - ปุ่มลอยเปลี่ยนสีตามสถานะ
-     ============================================================ ]]
+--[[
+  CLAY BOOST v2  -  Roblox mobile (Delta)
+  1) FPS boost   : low quality, no particles flood, cheap meshes, light-weight loader
+  2) Clay mode   : map / terrain / water / sky / clouds / players / NPC / models / VFX -> plasticine
+  3) Minecraft font (mc_font_v2) + adjustable font size
+  4) Stretched screen (adjustable)
+  5) No Shadow / Dim Light / No Fog toggles
+  Tap the "FPS" button to open the panel (scrollable). Drag the button to move it.
+]]
 
-local Players           = game:GetService("Players")
-local ReplicatedStorage = game:GetService("ReplicatedStorage")
-local UIS               = game:GetService("UserInputService")
-local HttpService       = game:GetService("HttpService")
-local TweenService      = game:GetService("TweenService")
-local LocalPlayer       = Players.LocalPlayer
-local Workspace         = game:GetService("Workspace")
+local G = (getgenv and getgenv()) or _G
+if G.ClayBoost and G.ClayBoost.Unload then pcall(G.ClayBoost.Unload, true) end
 
-local CONFIG = {
-    SaveFile   = "tower_macro_v4.json",
-    BtnPosFile = "tower_macro_btnpos_v4.json",
-    LogMax     = 120,
-    MatchRadius = 6,
+---------------------------------------------------------------- CONFIG
+local CFG = {
+	StretchValue   = 0.65,   -- 1 = normal, lower = more stretched (0.35 - 1)
+	FontScale      = 1.0,    -- text size multiplier (0.6 - 2.0), 1 = untouched
+	ScaleCoreGui   = true,   -- also scale Roblox's own UI text (chat, menu)
+	DimLevel       = 0.6,    -- Dim Light strength: 1 = normal, lower = darker (0.2 - 1)
+	LoadBudget     = 0.004,  -- seconds per frame spent while loading (was 0.008 -> lag)
+	WatchBudget    = 0.0015, -- seconds per frame for new objects / verify / rescan
+	RescanEvery    = 120,    -- seconds between safety re-scans (was 20 -> lag spikes)
+	FPSCap         = 0,      -- 0 = leave alone, e.g. 60
+	StripTextures  = true,   -- remove mesh textures / decals / SurfaceAppearance
+	StripClothing  = true,   -- remove Shirt/Pants/ShirtGraphic (clay body)
+	KeepFaces      = true,   -- keep the "face" decal on heads
+	Saturation     = 1.12,   -- plasticine color boost
+	SkyColor       = Color3.fromRGB(150, 205, 255), -- clay sky color
+	SkyDensity     = 0.3,    -- atmosphere density that paints the clay sky (0 = black sky)
+	VFXRateCap     = 12,     -- Boost: max particles/second per emitter
 }
-local has_fs = (type(writefile)=="function") and (type(readfile)=="function") and (type(isfile)=="function")
-
--- ============================================================
--- 🎨 DESIGN SYSTEM
--- ============================================================
-local Theme = {
-    Bg         = Color3.fromRGB(12, 10, 18),
-    Bg2        = Color3.fromRGB(20, 17, 28),
-    Card       = Color3.fromRGB(28, 24, 38),
-    Card2      = Color3.fromRGB(36, 31, 48),
-    CardHover  = Color3.fromRGB(46, 40, 60),
-    Border     = Color3.fromRGB(60, 52, 82),
-    BorderLit  = Color3.fromRGB(95, 80, 130),
-    Accent     = Color3.fromRGB(138, 98, 255),
-    AccentLit  = Color3.fromRGB(180, 145, 255),
-    AccentDark = Color3.fromRGB(90, 60, 180),
-    Text       = Color3.fromRGB(240, 235, 255),
-    TextDim    = Color3.fromRGB(165, 158, 195),
-    TextMuted  = Color3.fromRGB(110, 105, 140),
-    Success    = Color3.fromRGB(90, 220, 130),
-    Danger     = Color3.fromRGB(245, 95, 95),
-    Warning    = Color3.fromRGB(245, 185, 75),
-    Info       = Color3.fromRGB(90, 155, 245),
+local ON = {
+	Clay = true, Boost = true, Font = true, Stretch = true,
+	NoShadow = true, Dim = false, NoFog = true, Sky = true,
 }
+local MODE = { VFX = "clay" } -- "clay" = flat clay effects | "hide" = remove effects | "off" = untouched
 
-local TYPE_COLOR = {
-    Place   = Color3.fromRGB(90, 220, 130),
-    Upgrade = Color3.fromRGB(90, 155, 245),
-    Sell    = Color3.fromRGB(245, 95, 95),
-    Ability = Color3.fromRGB(245, 185, 75),
+---------------------------------------------------------------- SERVICES
+local Players         = game:GetService("Players")
+local RunService      = game:GetService("RunService")
+local Lighting        = game:GetService("Lighting")
+local UIS             = game:GetService("UserInputService")
+local HttpService     = game:GetService("HttpService")
+local MaterialService = game:GetService("MaterialService")
+local CoreGui
+pcall(function() CoreGui = game:GetService("CoreGui") end)
+local LP              = Players.LocalPlayer
+
+local SMOOTH = Enum.Material.SmoothPlastic
+local conns = {}
+local function track(c) conns[#conns + 1] = c return c end
+local function weak() return setmetatable({}, { __mode = "k" }) end
+local function debounce(fn, delay)
+	local t = 0
+	return function(...)
+		t += 1
+		local my, args = t, table.pack(...)
+		task.delay(delay, function()
+			if my == t then fn(table.unpack(args, 1, args.n)) end
+		end)
+	end
+end
+
+-- UI handles (declared early: procAll must skip our own panel)
+local gui, bar, barFill, barText, status, fpsLabel, panel
+
+---------------------------------------------------------------- FONT (Minecraft)
+local FONT_B64 = [==[
+AAEAAAAKAIAAAwAgT1MvMnJGho4AAAEoAAAAYGNtYXCHlCiaAAAEsAAAAIxnbHlm23U4CQAABtQAACdCaGVhZC3falIAAACs
+AAAANmhoZWEQAgfLAAAA5AAAACRobXR4H+IEAAAAAYgAAAMobG9jYfEW5v8AAAU8AAABlm1heHAA1QApAAABCAAAACBuYW1l
+FqcmpAAALhgAAAEWcG9zdADPAGYAAC8wAAAAIAABAAAAAQAALK00P18PPPUAAggAAAAAAOGVJBMAAAAA5zP6QgAA/wAGAAgA
+AAAACAACAAAAAAAAAAEAAAoA/wAAAAcAAAABAAYAAAEAAAAAAAAAAAAAAAAAAADKAAEAAADKACgACgAAAAAAAQAAAAAAAAAA
+AAAAAAAAAAAAAgTkAZAABQAEBAAEAAAA/4AEAAQAAAAEAABmAZkAAAAABAAAAAAAAAAAAAADAAAAAAAAAAAAAAAARlNUUgBA
+ACAgrAcA/wAAAAoAAQAAAAABAAAAAAUABwAAAAAgAAAGYgAAAoAAAAIAAAAEAAAABgAAAAYAAAAGAAAABgAAAAIAAAAFAAAA
+BQAAAAUAAAAGAAAAAgAAAAYAAAACAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAACAAAA
+AgAAAAUAAAAGAAAABQAAAAYAAAAHAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAEAAAABgAAAAYAAAAGAAAA
+BgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAYAAAAEAAAABgAAAAQAAAAGAAAA
+BgAAAAMAAAAGAAAABgAAAAYAAAAGAAAABgAAAAUAAAAGAAAABgAAAAIAAAAGAAAABQAAAAMAAAAGAAAABgAAAAYAAAAGAAAA
+BgAAAAYAAAAGAAAABAAAAAYAAAAGAAAABgAAAAYAAAAGAAAABgAAAAUAAAACAAAABQAAAAcAAAACAAAABQAAAAUAAAAEAAAA
+BgAAAAIAAAAGAAAABwAAAAQAAAAGAAAABgAAAAUAAQAHAAAABgAAAAQAAAAGAAAAAwAAAAMAAAAFAAIABgAAAAYAAAACAAAA
+BQABAAIAAAAEAAAABgAAAAYAAAAGAAAABgAAAAYAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAA
+AQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAYAAAABAAAAAQAAAAEAAAABAAAA
+AQAAAAEAAAAGAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAABAAAA
+AQAAAAEAAAABAAAAAQAAAAEAAAABAAAAAQAAAAYAAAABAAAAAQAAAAEAAAABAAAAAQAAAAEAAAAGAAAAAQAAAAEAAAABAAAA
+AQAAAAcAAAADAAAAAwAAAAMAAAADAAAABQAAAAUAAAAFAAAAAwAAAAYAAAAHAAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAB4
+AAAAGgAQAAMACgB+AKYA3gDvAP8BUwF4IBQgHiAiICYgrP//AAAAIAChAKgA4ADxAVIBeCAUIBggIiAmIKz////h/7//vv+9
+/7z/av9G4KvgqOCl4KLgHQABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAArACsAPwBTAI0AxQD9AUwBWQGDAawB1wHx
+Af4CCwIXAj0CdQKNAsYDAgMrA1UDgwOjA94EEAQkBDkEcgSHBL8E8wUeBT0FZwWSBa4FxgXbBf8GFwYvBksGfgaNBrYG3wcD
+ByIHVQd7B64HwQfdCAgIMQh5CKQI0gjkCREJIwlOCVsJaAmNCbQJ3woECikKSQpvCpIKpgrLCv0LEgs6C1ELdQufC8cL6wwU
+DDUMTAx3DJQM3Az/DSYNUA1cDYUNqA28DdgN/g4pDmwOgA65Dt0O8A9AD1EPXw+GD5MPqQ/KD+IP9RADEBkQPhBLEGAQbRCD
+ENIRFxFTEZQRxBHEEcQRxBHEEcQRxBHEEcQRxBHEEcQRxBHEEcQRxBHEEcQRxBHEEcQRxBHEEcQSDRINEg0SDRINEg0SDRIv
+Ei8SLxIvEi8SLxIvEi8SLxIvEi8SLxIvEi8SLxIvEi8SLxIvEi8SLxIvEi8STRJNEk0STRJNEk0STRJvEm8SbxJvEm8SfBKQ
+EqQSuBLOEvETFBM3E0QTXhOhAAAABQAAAAAFYgcAAAIABQAIAAsADwAAJQEBJwkCEQEnASEDESERBR39lP2UEwJs/ZQE/v2U
+EwJs+yhFBWIyAzr8xhMDOwM6+YsGdfzGEwM7+TIHAPkAAAACAAAAAAEABwAAAwAHAAAxESERAREhEQEA/wABAAEA/wACAAUA
++wAAAgAABAADAAcAAAMABwAAEREhESERIREBAAEAAQAEAAMA/QADAP0AAAIAAAAABQAHAAADAB8AAAERIREBESERIREhESER
+IREhESERIREhESERIREhESERAwD/AP8A/wABAP8AAQABAAEAAQABAP8AAQD/AP8A/wADAAEA/wD9AAIAAQABAAEAAgD+AAIA
+/gD/AP8A/wD+AAIA/gAABQAAAAAFAAcAAAcACwAPABMAGwAAIREhESERIREBESERAREhEQERIRkCIREhESERAgD+AAQA/wAB
+AAEA/AADAPwAAQABAAEAAgABAAEA/wD/AAIAAQD/AAEAAQD/AAEAAQD/AAEAAQABAP8A/wAAAAcAAAAABQAHAAADAAcACwAP
+ABMAFwAbAAAxESERIREhEQERIRkCIRkCIREBESERAREhEQEAAwABAPwAAQABAAEA/AABAAMAAQABAP8AAgD+AAEAAgD+AAIA
+AQD/AAEAAgD+AAEAAgD+AAEAAQD/AAAIAAAAAAUABwAAAwAHAAsADwAbAB8AIwAnAAAhESERIREhEQERIREBESERAREhESER
+IREhESERAREhESERIREBESERAQACAAEAAQD7AAEAAwABAP4A/wD/AAEAAQABAP0AAQABAAEA/gABAAEA/wABAP8AAQACAP4A
+AgABAP8A/gABAAEAAQABAP4A/gAEAAEA/wABAP8AAQABAP8AAAEAAAQAAQAHAAADAAARESERAQAEAAMA/QAABQAAAAAEAAcA
+AAMABwALAA8AEwAAIREhEQERIREBESEZAiEZAiERAgACAP0AAQD+AAEAAQACAAEA/wABAAEA/wABAAMA/QADAAEA/wABAAEA
+/wAABQAAAAAEAAcAAAMABwALAA8AEwAAMREhGQIhGQIhEQERIREBESERAgABAAEA/gABAP0AAgABAP8AAQABAP8AAQADAP0A
+AwABAP8AAQABAP8AAAUAAAIABAAFAAADAAcACwAPABMAABERIREhESERAREhEQERIREhESERAQACAAEA/QACAP0AAQACAAEA
+AgABAP8AAQD/AAEAAQD/AAEAAQD/AAEA/wAAAQAAAQAFAAYAAAsAAAERIREhESERIREhEQIA/gACAAEAAgD+AAEAAgABAAIA
+/gD/AP4AAAEAAP8AAQACAAADAAARESERAQD/AAMA/QAAAQAAAwAFAAQAAAMAABERIREFAAMAAQD/AAABAAAAAAEAAgAAAwAA
+MREhEQEAAgD+AAAFAAAAAAUABwAAAwAHAAsADwATAAAxESEZAiEZAiEZAiEZAiERAQABAAEAAQABAAEA/wABAAIA/gACAAEA
+/wABAAIA/gACAAEA/wAABQAAAAAFAAcAAAMABwAPABcAGwAAIREhEQERIREBESERIREhESERIREhESERAREhEQEAAwD+AAEA
+/QABAAEA/wADAP8AAQABAPwAAwABAP8AAwABAP8A/gAFAP0A/wD/AAMAAQABAPsABQABAP8AAAEAAAAABQAHAAALAAAxESER
+IREhESERIRECAP8AAQABAAIAAQAEAAEAAQD6AP8AAAYAAAAABQAHAAAHAAsADwATABcAGwAAMREhESERIREBESEZAiERAREh
+EQERIREBESERAQADAAEA/AABAAIA/AABAAMAAQD8AAMAAgD/AAEA/gACAAEA/wABAAEA/wACAAEA/wD/AAIA/gACAAEA/wAA
+AAcAAAAABQAHAAADAAcACwAPABMAFwAbAAAhESERAREhESERIREBESERAREhEQERIREBESERAQADAPwAAQADAAEA/QACAPwA
+AQADAAEA/AADAAEA/wABAAEA/wACAP4AAgABAP8AAgABAP8A/wACAP4AAgABAP8AAAMAAAAABQAHAAADAAcAEwAAAREhGQIh
+EQERIREhESERIREhEQEAAQABAAEA/AABAAMA/wACAAQAAQD/AAEAAQD/APsAAgACAP8AAwABAPkAAAAEAAAAAAUABwAAAwAH
+AAsAEwAAIREhEQERIREhESERAREhESERIREBAAMA/AABAAMAAQD7AAUA/AADAAEA/wABAAEA/wADAP0AAwADAP8A/wD/AAAF
+AAAAAAUABwAAAwAHAA8AEwAXAAAhESEZAiERIREhESERIRkCIRkCIREBAAMAAQD7AAEAAwD9AAEAAgABAP8AAQACAP4ABAD/
+AP8A/gAEAAEA/wABAAEA/wAAAAMAAAAABQAHAAADAAcADwAAIREhGQIhGQIhESERIRECAAEAAQD9AP8ABQADAP0AAwABAP8A
+AQACAP8AAgD9AAAHAAAAAAUABwAAAwAHAAsADwATABcAGwAAIREhEQERIREhESERAREhEQERIREhESERAREhEQEAAwD8AAEA
+AwABAPwAAwD8AAEAAwABAPwAAwABAP8AAQACAP4AAgD+AAIAAQD/AAEAAgD+AAIA/gACAAEA/wAABQAAAAAFAAcAAAMABwAL
+ABMAFwAAIREhGQIhEQERIREBESERIREhEQERIREBAAIAAQD8AAEAAwD9AAMAAQD8AAMAAQD/AAEAAQD/AAMAAgD+AP4AAQAB
+AAIA/AAEAAEA/wAAAAIAAAAAAQAFAAADAAcAADERIREBESERAQD/AAEAAgD+AAMAAgD+AAACAAD/AAEABQAAAwAHAAARESER
+AREhEQEA/wABAP8AAwD9AAQAAgD+AAAHAAAAAAQABwAAAwAHAAsADwATABcAGwAAIREhEQERIREBESERAREhGQIhGQIhGQIh
+EQMAAQD+AAEA/gABAP4AAQABAAEAAQABAP8AAQABAP8AAQABAP8AAQABAP8AAQABAP8AAQABAP8AAQABAP8AAAACAAABAAUA
+BAAAAwAHAAARESERAREhEQUA+wAFAAEAAQD/AAIAAQD/AAAHAAAAAAQABwAAAwAHAAsADwATABcAGwAAMREhGQIhGQIhGQIh
+EQERIREBESERAREhEQEAAQABAAEA/gABAP4AAQD+AAEAAQD/AAEAAQD/AAEAAQD/AAEAAQD/AAEAAQD/AAEAAQD/AAEAAQD/
+AAAABgAAAAAFAAcAAAMABwALAA8AEwAXAAAhESERAREhGQIhEQERIREBESERAREhEQIAAQD/AAEAAQD8AAEAAwABAPwAAwAB
+AP8AAgABAP8AAQABAP8AAgABAP8A/wACAP4AAgABAP8AAAAEAAAAAAYABwAAAwAHAA8AEwAAIREhEQERIREBESERIREhEQER
+IREBAAQA+wABAAEAAgABAAEA+wAEAAEA/wABAAUA+wABAAMA/gADAPwABAABAP8AAAIAAAAABQAHAAALAA8AADERIREhESER
+IREhGQIhEQEAAwABAP8A/QADAAYA/wABAPoABAD8AAYAAQD/AAAAAwAAAAAFAAcAAAMABwATAAABESERAREhEQERIREhESER
+IREhEQQAAQD/AAEA+wAEAP0AAwD9AAMAAQADAP0ABAABAP8A+wAHAP8A/wD/AP0A/wAABQAAAAAFAAcAAAMABwALAA8AEwAA
+IREhGQIhESERIREBESERAREhEQEAAwABAPsAAQADAAEA/AADAAEA/wABAAEA/wAFAPsABAABAP8AAQABAP8AAAACAAAAAAUA
+BwAAAwALAAABESERAREhESERIREEAAEA+wAEAP0AAwABAAUA+wD/AAcA/wD7AP8AAAEAAAAABQAHAAALAAAxESERIREhESER
+IREFAPwAAgD+AAQABwD/AP8A/wD9AP8AAAEAAAAABQAHAAAJAAAxESERIREhESERBQD8AAIA/gAHAP8A/wD/APwAAAQAAAAA
+BQAHAAADAAkADQARAAAhESEZAiERIREhESEZAiERAQADAP8AAgD7AAEABAABAP8AAQADAAEA/AAFAPsABQABAP8AAAEAAAAA
+BQAHAAALAAAxESERIREhESERIREBAAMAAQD/AP0ABwD+AAIA+QAEAPwAAAEAAAAAAwAHAAALAAAxESERIREhESERIREBAP8A
+AwD/AAEAAQAFAAEA/wD7AP8AAAMAAAAABQAHAAADAAcACwAAIREhEQERIREhESERAQADAPwAAQADAAEAAQD/AAEAAQD/AAYA
++gAABQAAAAAFAAcAAAMABwALABMAFwAAIREhEQERIREBESERAREhESERIREBESERBAABAP4AAQD/AAEA/AABAAIA/gADAAEA
+AwD9AAMAAQD/AAIAAQD/APsABwD+AP8A/AAGAAEA/wAAAQAAAAAFAAcAAAUAADERIREhEQEABAAHAPoA/wAAAwAAAAAFAAcA
+AAMACwATAAABESERAREhESERIREhESERIREhEQIAAQD9AAEAAQD/AAMA/wABAAEABAABAP8A/AAHAP8A/wD7AAUAAQABAPkA
+AAMAAAAABQAHAAADAAsAEwAAAREhEQERIREhESERIREhESERIRECAAEA/QABAAEA/wADAP8AAQABAAQAAQD/APwABwD/AP8A
++wADAAEAAwD5AAAEAAAAAAUABwAAAwAHAAsADwAAIREhEQERIREhESERAREhEQEAAwD8AAEAAwABAPwAAwABAP8AAQAFAPsA
+BQD7AAUAAQD/AAACAAAAAAUABwAAAwANAAABESERAREhESERIREhEQQAAQD7AAQA/QADAP0ABQABAP8A+wAHAP8A/wD/APwA
+AAYAAAAABQAHAAADAAcACwAPABMAFwAAIREhESERIREBESERIREhEQERIREBESERAQACAAEAAQD+AAEA/AABAAMAAQD8AAMA
+AQD/AAEA/wABAAEA/wAFAPsAAQAEAPwABAABAP8AAAMAAAAABQAHAAADAAcAEQAAIREhEQERIREBESERIREhESERBAABAP8A
+AQD7AAQA/QADAP0ABAD8AAUAAQD/APsABwD/AP8A/wD8AAAGAAAAAAUABwAAAwAHAAsADwATABcAACERIREBESERIREhEQER
+IREBESEZAiERAQADAPwAAQADAAEA/AADAPwAAQAEAAEA/wABAAEA/wADAP0AAwABAP8AAQABAP8AAQABAP8AAAABAAAAAAUA
+BwAABwAAIREhESERIRECAP4ABQD+AAYAAQD/APoAAAMAAAAABQAHAAADAAcACwAAIREhEQERIREhESERAQADAPwAAQADAAEA
+AQD/AAEABgD6AAYA+gAABQAAAAAFAAcAAAMABwALAA8AEwAAIREhEQERIREhESERAREhESERIRECAAEA/gABAAEAAQD8AAEA
+AwABAAEA/wABAAIA/gACAP4AAgAEAPwABAD8AAADAAAAAAUABwAAAwALABMAAAERIREBESERIREhESERIREhESERAgABAP0A
+AQABAP8AAwD/AAEAAQACAAEA/wD+AAcA+wD/AP8AAQABAAUA+QAACQAAAAAFAAcAAAMABwALAA8AEwAXABsAHwAjAAAxESER
+IREhEQERIREhESERAREhEQERIREhESERAREhESERIREBAAMAAQD8AAEAAQABAP4AAQD+AAEAAQABAPwAAQADAAEAAwD9AAMA
+/QADAAEA/wABAP8AAQABAP8AAQABAP8AAQD/AAEAAQD/AAEA/wAABQAAAAAFAAcAAAMABwALAA8AEwAAIREhEQERIREhESER
+AREhESERIRECAAEA/gABAAEAAQD8AAEAAwABAAUA+wAFAAEA/wABAP8AAQABAP8AAQD/AAAFAAAAAAUABwAABQAJAA0AEQAX
+AAAxESERIREBESEZAiEZAiEZAiERIREBAAQA/AABAAEAAQD8AAUAAgD/AP8AAgABAP8AAQABAP8AAQABAP8AAQABAAEA/gAA
+AAEAAAAAAwAHAAAHAAAxESERIREhEQMA/gACAAcA/wD7AP8AAAUAAAAABQAHAAADAAcACwAPABMAACERIREBESERAREhEQER
+IREBESERBAABAP4AAQD+AAEA/gABAP4AAQABAP8AAQACAP4AAgABAP8AAQACAP4AAgABAP8AAAEAAAAAAwAHAAAHAAAxESER
+IREhEQIA/gADAAEABQABAPkAAAUAAAQABQAHAAADAAcACwAPABMAABERIREhESERAREhESERIREBESERAQADAAEA/AABAAEA
+AQD+AAEABAABAP8AAQD/AAEAAQD/AAEA/wABAAEA/wAAAQAA/wAFAAAAAAMAABERIREFAP8AAQD/AAABAAAGAAIABwAAAwAA
+EREhEQIABgABAP8AAAMAAAAABQAFAAADAA0AEQAAEREhGQIhESERIREhEQERIREBAAMA/QADAAEA/AADAAEAAQD/AP8AAQAB
+AAEAAQD8AAQAAQD/AAAAAwAAAAAFAAcAAAMABwARAAABESERAREhEQERIREhESERIREEAAEA/QACAPwAAQABAP8AAwABAAMA
+/QADAAEA/wD8AAcA/QD/AP4A/wAABQAAAAAFAAUAAAMABwALAA8AEwAAIREhGQIhESERIREBESERAREhEQEAAwABAPsAAQAD
+AAEA/AADAAEA/wABAAEA/wADAP0AAgABAP8AAQABAP8AAAADAAAAAAUABwAAAwAHABEAABERIRkCIREBESERIREhESERAQAC
+AP4AAwD/AAEAAQABAAMA/QADAAEA/wD8AAEAAgABAAMA+QAAAAMAAAAABQAFAAADAA0AEQAAIREhEQERIREhESERIRkCIREB
+AAQA+wABAAMAAQD8AAMAAQD/AAEAAwD/AAEA/gD/AAMAAQD/AAAAAgAAAAAEAAcAAAsADwAAIREhESERIREhESEZAiERAQD/
+AAEAAQACAP4AAgAEAAEAAQD/AP8A/AAGAAEA/wAAAAMAAP8ABQAFAAADAAcAEQAAEREhEQERIREBESERIREhESERBAD8AAEA
+AwD9AAMA/QAEAP8AAQD/AAMAAgD+AP4AAQABAAIAAQD7AAADAAAAAAUABwAAAwAHAA8AACERIREBESERAREhESERIREEAAEA
+/QACAPwAAQABAP8ABAD8AAQAAQD/APwABwD9AP8A/QAAAgAAAAABAAcAAAMABwAAMREhEQERIREBAP8AAQAFAPsABgABAP8A
+AAQAAP8ABQAGAAADAAcACwAPAAABESERAREhESERIREBESERAQADAPwAAQADAAEA/wABAP8AAQD/AAEAAgD+AAQA/AAFAAEA
+/wAABQAAAAAEAAcAAAMABwALAA8AFwAAIREhEQERIREBESEZAiERAREhESERIREDAAEA/gABAP8AAQABAPwAAQABAP8AAQD/
+AAEAAQD/AAIAAQD/AAEAAQD/APwABwD8AP8A/gAAAAIAAAAAAgAHAAADAAcAACERIREBESERAQABAP4AAQABAP8AAQAGAPoA
+AAQAAAAABQAFAAADAAcADQARAAABESERAREhESERIREhEQERIRECAAEAAQABAPsAAgD/AAIAAQACAAIA/gD+AAQA/AAFAP8A
+/AAEAAEA/wAAAgAAAAAFAAUAAAMACQAAIREhESERIREhEQQAAQD7AAQA/QAEAPwABQD/APwAAAQAAAAABQAFAAADAAcACwAP
+AAAhESERAREhESERIREBESERAQADAPwAAQADAAEA/AADAAEA/wABAAMA/QADAP0AAwABAP8AAAMAAP8ABQAFAAADAA8AEwAA
+AREhEQERIREhESERIREhEQERIREEAAEA+wABAAEA/wADAP0AAQACAAIAAgD+AP0ABgD/AP8A/wD/AP4ABQABAP8AAAMAAP8A
+BQAFAAADAAcAEwAAEREhGQIhEQERIREhESERIREhEQEAAgABAP0AAwD/AAEAAQACAAIA/gACAAEA/wD7AAIAAQABAAEAAQD6
+AAAAAwAAAAAFAAUAAAMACwAPAAABESERAREhESERIREBESERBAABAPsAAQABAP8AAQACAAMAAQD/AP0ABQD/AP8A/QAEAAEA
+/wAABQAAAAAFAAUAAAMABwALAA8AEwAAMREhGQIhEQERIREBESEZAiERBAABAPwAAwD8AAEABAABAP8AAQABAP8AAQABAP8A
+AQABAP8AAQABAP8AAAIAAAAAAwAHAAADAA8AACERIREBESERIREhESERIRECAAEA/gD/AAEAAQABAP8AAQD/AAEAAwABAAIA
+/gD/AP0AAAIAAAAABQAFAAADAAkAABERIRkCIREhEQEAAwABAAEABAD8AP8AAQAEAPsAAAAFAAAAAAUABQAAAwAHAAsADwAT
+AAAhESERAREhESERIREBESERIREhEQIAAQD+AAEAAQABAPwAAQADAAEAAQD/AAEAAQD/AAEA/wABAAMA/QADAP0AAAIAAAAA
+BQAFAAADAA0AABERIRkCIREhESERIREBAAEAAQABAAEAAQAEAPwA/wABAAIA/gAEAPsAAAAJAAAAAAUABQAAAwAHAAsADwAT
+ABcAGwAfACMAADERIREhESERAREhESERIREBESERAREhESERIREBESERIREhEQEAAwABAPwAAQABAAEA/gABAP4AAQABAAEA
+/AABAAMAAQABAP8AAQD/AAEAAQD/AAEA/wABAAEA/wABAAEA/wABAP8AAQABAP8AAQD/AAADAAD/AAUABQAAAwAHAA8AABER
+IREBESERAREhESERIREEAPwAAQADAP0AAwABAP8AAQD/AAMAAwD9AP4AAQABAAMA+wAAAwAAAAAFAAUAAAcACwATAAAxESER
+IREhEQERIRkCIREhESERAQABAAMA/QABAP0ABQD/AAEAAQD/AP8AAgABAP8AAQABAAEA/wD/AAAABQAAAAAEAAcAAAMABwAL
+AA8AEwAAIREhEQERIREBESEZAiEZAiERAgACAP0AAQD+AAEAAQACAAEA/wABAAIA/gACAAEA/wABAAIA/gACAAEA/wAAAQAA
+AAABAAcAAAMAADERIREBAAcA+QAABQAAAAAEAAcAAAMABwALAA8AEwAAMREhGQIhGQIhEQERIREBESERAgABAAEA/gABAP0A
+AgABAP8AAQACAP4AAgABAP8AAQACAP4AAgABAP8AAAQAAAUABgAHAAADAAcACwAPAAARESERIREhEQERIREhESERAQACAAIA
+/AACAAIAAQAFAAEA/wABAP8AAQABAP8AAQD/AAACAAAAAAEABwAAAwAHAAAxESERAREhEQEA/wABAAUA+wAGAAEA/wAAAwAA
+AAAEAAYAAAMABwALAAAhESERAREhGQIhEQEAAwD8AAEAAwABAP8AAQAEAPwABAABAP8AAAACAAAAAAQABgAADwATAAAxESER
+IREhESERIREhESERAREhEQEA/wABAAEAAQD/AAIA/gABAAEAAgABAAEA/wD/AP4A/wAFAAEA/wAABQAAAgADAAUAAAMABwAL
+AA8AEwAAEREhESERIREBESERAREhESERIREBAAEAAQD+AAEA/gABAAEAAQACAAEA/wABAP8AAQABAP8AAQABAP8AAQD/AAAF
+AAAAAAUABwAAEwAXABsAHwAjAAAhESERIREhESERIREhESERIREhEQERIREhESERAREhESERIRECAP8AAQD/AAEAAQABAP8A
+AQD/AP4AAQABAAEA/AABAAMAAQABAAEAAQABAAEA/wD/AP8A/wD/AAUAAQD/AAEA/wABAAEA/wABAP8AAAIAAAAAAQAHAAAD
+AAcAADERIREBESERAQD/AAEAAwD9AAQAAwD9AAAFAAD/AAUABgAABwALAA8AEwAbAAABESERIREhEQERIREhESERAREhEQER
+IREhESERAgD/AAMA/wABAAEA+wABAAMAAQD8AAEAAQABAP8AAQABAP8A/wACAAEA/wADAP0AAgABAP8AAQABAAEA/wD/AAAD
+AAAAAAYABwAABwALAA8AAAERIREhESERAREhEQERIRECAAIA/wABAAEA/AD/AAYAAgADAP8A/wD/AP8ABQD7AP8ABwD5AAAB
+AAACAAMABgAABwAAEREhESERIRECAP4AAwACAAIAAQABAPwAAAoAAAAABQAFAAADAAcACwAPABMAFwAbAB8AIwAnAAAhESER
+IREhEQERIREhESERAREhESERIREBESERIREhEQERIREhESERAgABAAEAAQD8AAEAAQABAPwAAQABAAEA/gABAAEAAQD+AAEA
+AQABAAEA/wABAP8AAQABAP8AAQD/AAEAAQD/AAEA/wABAAEA/wABAP8AAQABAP8AAQD/AAABAAABAAUAAwAABQAAAREhESER
+BAD8AAUAAQABAAEA/gAAAQEAAgAEAAMAAAMAAAERIREBAAMAAgABAP8AAAMAAAAABgAHAAAFAA0AEQAAAREhESERAREhESER
+IREBESERAgACAP8AAgD/AAEA/AD/AAYAAgADAP4A/wD/AAEAAQADAPsA/wAHAPkAAAEAAAYABQAHAAADAAARESERBQAGAAEA
+/wAAAgAABAADAAcAAAMABwAAAREhEQERIRECAP8A/wADAAUAAQD/AP8AAwD9AAACAAD/AAUABgAAAwAPAAARESERAREhESER
+IREhESERBQD9AP4AAgABAAIA/gD/AAEA/wACAAIAAQACAP4A/wD+AAACAAAEAAIABwAABQAJAAARESERIREBESERAQABAP8A
+AQAEAAIA/wD/AAIAAQD/AAABAAAEAAIABwAABwAAEREhESERIREBAP8AAgAEAAEAAQABAP0AAAECAAYABAAHAAADAAABESER
+AgACAAYAAQD/AAABAAD/AAUABgAACQAAEREhESERIREhEQEAAwABAPwA/wAHAPsABQD6AP8AAAMAAAAABQAGAAADAA0AEQAA
+EREhEQERIREhESERIREhESERAQABAP8AAQD/AAIAAQABAAQAAQD/APwAAwABAAEAAQD6AAYA+gAAAQAAAwABAAQAAAMAABER
+IREBAAMAAQD/AAACAQD/AAQAAQAAAwAHAAABESEZAiERAQACAAEA/wABAP8AAQABAP8AAAABAAAFAAEABwAAAwAAEREhEQEA
+BQACAP4AAAIAAAQAAwAHAAADAAcAAAERIREBESERAgD/AP8AAwAFAAEA/wD/AAMA/QAACgAAAAAFAAUAAAMABwALAA8AEwAX
+ABsAHwAjACcAADERIREhESERAREhESERIREBESERIREhEQERIREhESERAREhESERIREBAAEAAQD+AAEAAQABAP4AAQABAAEA
+/AABAAEAAQD8AAEAAQABAAEA/wABAP8AAQABAP8AAQD/AAEAAQD/AAEA/wABAAEA/wABAP8AAQABAP8AAQD/AAAIAAAAAAUA
+BwAAAwAJAA0AEQAVABkAHQAhAAAxESERIREhESERAREhEQERIREBESEZAiERAREhEQERIREBAAIAAQABAPwAAQACAAEA/QAB
+AAEA/AABAAMAAQABAP8AAgD/AP8AAQACAP4AAQABAP8AAQABAP8AAQACAP4AAQACAP4AAQABAP8AAAAHAAAAAAUABwAAAwAH
+AA0AEQAVABkAHQAAMREhGQIhEQERIREhEQERIRkCIREBESERAREhEQEAAQACAP8AAgD9AAEAAQD8AAEAAwABAAEA/wABAAIA
+/gD/AAEAAgD9AAMAAQD/AAEAAgD+AAEAAgD+AAEAAQD/AAAHAAAAAAUABwAAAwAHAA0AEQAVAB0AIQAAMREhGQIhEQERIREh
+EQERIRkCIREhESERIREhEQERIREBAAEAAgD/AAIA/QABAAEA/AABAP8AAgACAAEAAQD/AAEAAgD+AP8AAQACAP0AAwABAP8A
+AQACAP4AAQABAAEA/QACAAEA/wAABgAAAAAFAAcAAAMABwALAA8AEwAXAAAhESEZAiERIREhGQIhGQIhEQERIREBAAMAAQD7
+AAEAAQABAP8AAQABAP8AAQABAP8AAgD+AAIAAQD/AAEAAQD/AAIAAQD/AAAACQAAAQAFAAYAAAMABwALAA8AEwAXABsAHwAj
+AAARESERIREhEQERIREhESERAREhEQERIREhESERAREhESERIREBAAMAAQD8AAEAAQABAP4AAQD+AAEAAQABAPwAAQADAAEA
+AQABAP8AAQD/AAEAAQD/AAEA/wABAAEA/wABAAEA/wABAP8AAQABAP8AAQD/AAACAAAAAAUABwAAAwAPAAABESERAREhESER
+IREhESERBAABAPsAAQADAP0AAwD9AAMAAQD/AP0ABwD+AP8A/wD/AP4AAAMAAAEABQAGAAADAAcACwAAAREhEQERIREBESER
+AgABAP0ABQD9AAEAAQABAP8AAgABAP8AAgABAP8AAAIAAAAABQAIAAADAA8AAAERIREBESERIREhESERIREEAAEA+wABAAMA
+/QADAP0AAwACAP4A/QAIAP4A/wD+AP8A/gAAAQAAAwAGAAQAAAMAABERIREGAAMAAQD/AAACAAAEAAIABwAAAwAHAAARESEZ
+AiERAQABAAQAAgD+AAIAAQD/AAAAAgAABAACAAcAAAMABwAAEREhGQIhEQEAAQAEAAEA/wABAAIA/gAAAAIAAP8AAgACAAAD
+AAcAABERIRkCIREBAAEA/wABAP8AAQACAP4AAAACAAAEAAIABwAAAwAHAAABESERAREhEQEAAQD+AAEABAABAP8AAQACAP4A
+AAQAAAQABAAHAAADAAcACwAPAAARESERIREhEQERIREhESERAQABAAEA/gABAAEAAQAEAAIA/gACAP4AAgABAP8AAQD/AAAE
+AAAEAAQABwAAAwAHAAsADwAAEREhESERIREBESERIREhEQEAAQABAP4AAQABAAEABAABAP8AAQD/AAEAAgD+AAIA/gAABAAA
+/wAEAAIAAAMABwALAA8AABERIREhESERAREhESERIREBAAEAAQD+AAEAAQABAP8AAQD/AAEA/wABAAIA/gACAP4AAAEAAAMA
+AgAFAAADAAARESERAgADAAIA/gAAAwAAAAAFAAEAAAMABwALAAAxESERIREhESERIREBAAEAAQABAAEAAQD/AAEA/wABAP8A
+AAUAAAAABgAHAAADAAcAGwAfACMAACERIRkCIREhESERIREhESERIREhESERIREhEQERIREBESERAgADAAEA+wD/AAEA/wAB
+AAEAAgD+AAIA/gADAAEA/AADAAEA/wABAAEA/wABAAEAAQABAAEA/wD/AP8A/wD/AAQAAQD/AAEAAQD/AAAAAAAAAAQANgAD
+AAEECQABAEQAAAADAAEECQACAA4ARAADAAEECQAEAFQAUgADAAEECQAGADoApgBNAGkAbgBlAGMAcgBhAGYAdAAgAFMAZQB2
+AGUAbgAgAEMAeQByAGkAbABsAGkAYwAgACgAcgB1AHMAcwBpAGEAbgApAFIAZQBnAHUAbABhAHIATQBpAG4AZQBjAHIAYQBm
+AHQAIABTAGUAdgBlAG4AIABDAHkAcgBpAGwAbABpAGMAIAAoAHIAdQBzAHMAaQBhAG4AKQAgAFIAZQBnAHUAbABhAHIATQBp
+AG4AZQBjAHIAYQBmAHQAUwBlAHYAZQBuAEMAeQByAGkAbABsAGkAYwByAHUAcwBzAGkAYQBuAAAAAwAAAAAAAADMAGYAAAAA
+AAAAAAAAAAAAAAAAAAAAAA==
+]==]
+
+local function b64decode(data)
+	data = data:gsub("[^%w%+/=]", "")
+	local map, chars = {}, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	for i = 1, 64 do map[string.byte(chars, i)] = i - 1 end
+	local out, n = {}, 0
+	for i = 1, #data, 4 do
+		local a, b, c, d = string.byte(data, i, i + 3)
+		a, b, c, d = map[a], map[b], map[c], map[d]
+		n += 1
+		out[n] = string.char(a * 4 + b // 16)
+		if c then
+			n += 1
+			out[n] = string.char((b % 16) * 16 + c // 4)
+			if d then
+				n += 1
+				out[n] = string.char((c % 4) * 64 + d)
+			end
+		end
+	end
+	return table.concat(out)
+end
+
+local FONT, FONTMODE
+local function loadFont()
+	if FONTMODE then return end
+	local ok = pcall(function()
+		assert(writefile and getcustomasset, "no file api")
+		local dir = "ClayBoost"
+		if makefolder and isfolder and not isfolder(dir) then makefolder(dir) end
+		local ttf, json = dir .. "/minecraft.ttf", dir .. "/minecraft.json"
+		writefile(ttf, b64decode(FONT_B64))
+		writefile(json, HttpService:JSONEncode({
+			name = "Minecraft",
+			faces = { { name = "Regular", weight = 400, style = "normal", assetId = getcustomasset(ttf) } },
+		}))
+		FONT = Font.new(getcustomasset(json))
+	end)
+	FONTMODE = (ok and FONT) and "face" or "enum" -- enum = pixel fallback (Arcade)
+end
+
+---------------------------------------------------------------- ORIGINAL VALUES (for restore)
+local orig = {
+	clay = weak(), boost = weak(), font = weak(), fsize = weak(),
+	shadow = weak(), dim = weak(), fx = weak(),
 }
+local tinted, fxDone, sized, dimmed = weak(), weak(), weak(), weak()
 
-local function tw(obj, t, props, style, dir)
-    local info = TweenInfo.new(t or 0.18, style or Enum.EasingStyle.Quad, dir or Enum.EasingDirection.Out)
-    local tn = TweenService:Create(obj, info, props)
-    tn:Play()
-    return tn
-end
-local function corner(obj, r)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, r or 10)
-    c.Parent = obj
-    return c
-end
-local function stroke(obj, color, thickness)
-    local s = Instance.new("UIStroke")
-    s.Color = color or Theme.Border
-    s.Thickness = thickness or 1
-    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    s.Parent = obj
-    return s
-end
-local function gradient(obj, c1, c2, rotation)
-    local g = Instance.new("UIGradient")
-    g.Color = ColorSequence.new(c1, c2)
-    g.Rotation = rotation or 90
-    g.Parent = obj
-    return g
+local function save(cat, inst, key, val)
+	local t = orig[cat]
+	local o = t[inst]
+	if not o then o = {} t[inst] = o end
+	if o[key] == nil then o[key] = val end
 end
 
--- ============================================================
--- 📝 Log
--- ============================================================
-local Log = { Lines = {}, Version = 0 }
-function Log:add(msg, level)
-    local line = string.format("[%s] %s", os.date("%H:%M:%S"), tostring(msg))
-    table.insert(self.Lines, 1, { text = line, level = level or "info" })
-    while #self.Lines > CONFIG.LogMax do table.remove(self.Lines) end
-    self.Version = self.Version + 1
-    print("[Macro]", msg)
+local function trySet(inst, prop, val)
+	return pcall(function() inst[prop] = val end)
 end
 
--- ============================================================
--- 🔗 Remote Logic
--- ============================================================
-local function classifyRemote(r)
-    local l = r.Name:lower()
-    if l:find("upgrade") then return "Upgrade", 100 end
-    if l:find("sell") or l:find("remove") or l:find("delete") then return "Sell", 100 end
-    if l:find("ability") or l:find("activate") or l:find("trigger") or l:find("action") then return "Ability", 100 end
-    if l:find("place") or l:find("deploy") then return "Place", 100 end
-    if l:find("summon") then return "Place", 80 end
-    if l:find("tower") then return "Place", 50 end
-    if l:find("unit") then return "Place", 30 end
-    return nil, 0
-end
-
-local function getAllRemotes()
-    local list = {}
-    for _, obj in ipairs(ReplicatedStorage:GetDescendants()) do
-        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") then
-            table.insert(list, obj)
-        end
-    end
-    return list
-end
-
--- ============================================================
--- 📦 State
--- ============================================================
-local Macro = {
-    Recording = false, Playing = false,
-    Actions = {}, StartTime = 0,
-    Macros = {},
-    Filter = { Place=true, Upgrade=true, Sell=true, Ability=true },
-    PlayProgress = 0, PlayTotal = 0,
+---------------------------------------------------------------- CLAY COLOR HELPERS
+local PALETTE = {
+	Color3.fromRGB(235, 87, 87),  Color3.fromRGB(255, 170, 60), Color3.fromRGB(255, 220, 80),
+	Color3.fromRGB(110, 200, 90), Color3.fromRGB(70, 170, 230), Color3.fromRGB(150, 110, 230),
+	Color3.fromRGB(240, 120, 180), Color3.fromRGB(90, 210, 200),
 }
-local Registry = {}
-local GlobalHookOK = false
-local UI = {}
-
--- ============================================================
--- 🔗 Safe Hook System (Non-blocking)
--- ============================================================
-local function hookAll(auto)
-    local hooked = 0
-    for _, r in ipairs(getAllRemotes()) do
-        local t, score = classifyRemote(r)
-        if t and (not auto or score >= 50) then
-            Registry[r] = { type = t, score = score }
-            hooked = hooked + 1
-        end
-    end
-    if hooked == 0 then Log:add("❌ ไม่พบ remote", "danger") return false end
-
-    if not GlobalHookOK and type(hookmetamethod) == "function" then
-        local ok = pcall(function()
-            local oldNamecall
-            oldNamecall = hookmetamethod(game, "__namecall", function(self, ...)
-                local entry = Registry[self]
-                if entry and Macro.Recording then
-                    local m = getnamecallmethod()
-                    if m == "FireServer" or m == "InvokeServer" then
-                        -- 🔥 ป้องกันเกมหน่วง: ใช้ task.spawn แยก Thread ในการบันทึก
-                        local safeArgs = {...}
-                        task.spawn(function()
-                            pcall(function()
-                                table.insert(Macro.Actions, {
-                                    Time = tick() - Macro.StartTime,
-                                    Type = entry.type,
-                                    RemotePath = self:GetFullName(),
-                                    Args = safeArgs,
-                                })
-                                Log:add(string.format("⏺ [%s] %s", entry.type, self.Name), entry.type:lower())
-                            end)
-                        end)
-                    end
-                end
-                -- ส่งค่ากลับให้เกมทำงานปกติทันที
-                return oldNamecall(self, ...)
-            end)
-        end)
-        if ok then
-            GlobalHookOK = true
-            Log:add("✅ Safe Global hook installed", "success")
-        else
-            Log:add("❌ hookmetamethod failed", "danger")
-            return false
-        end
-    end
-
-    local counts = {}
-    for _, e in pairs(Registry) do counts[e.type] = (counts[e.type] or 0) + 1 end
-    local parts = {}
-    for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-        if counts[t] then table.insert(parts, t..":"..counts[t]) end
-    end
-    Log:add(string.format("🔗 Hooked %d remotes (%s)", hooked, table.concat(parts, " ")), "info")
-    return true
+local function hashStr(s)
+	local h = 0
+	for i = 1, #s do h = (h * 31 + string.byte(s, i)) % 100003 end
+	return h
+end
+local function tint(c)
+	local h, s, v = c:ToHSV()
+	return Color3.fromHSV(h, math.min(1, s * CFG.Saturation), math.min(1, v * 1.03))
+end
+local function flatSeq(cs) -- gradient -> one flat clay color
+	local kp = cs.Keypoints
+	return ColorSequence.new(tint(kp[math.max(1, math.ceil(#kp / 2))].Value))
 end
 
--- ============================================================
--- 💾 Serialize / Deserialize
--- ============================================================
-local function ser(v, d)
-    d = d or 0
-    if d > 5 then return {__t="deep"} end
-    local t = typeof(v)
-    if t == "Vector3" then return {__t="V3", X=v.X, Y=v.Y, Z=v.Z} end
-    if t == "CFrame"  then return {__t="CF", C={v:GetComponents()}} end
-    if t == "Color3"  then return {__t="C3", R=v.R, G=v.G, B=v.B} end
-    if t == "UDim2"   then return {__t="U2", XS=v.X.Scale, XO=v.X.Offset, YS=v.Y.Scale, YO=v.Y.Offset} end
-    if t == "EnumItem" then return {__t="Enum", V=tostring(v)} end
-    if t == "Instance" then
-        if v:IsA("Model") or v:IsA("BasePart") then
-            local prim = v:IsA("BasePart") and v or (v.PrimaryPart or v:FindFirstChildWhichIsA("BasePart"))
-            local pos = prim and prim.Position
-            return {__t="Inst", P=v:GetFullName(), Name=v.Name, ClassName=v.ClassName,
-                    Pos=pos and {pos.X, pos.Y, pos.Z} or nil}
-        end
-        return {__t="Inst", P=v:GetFullName()}
-    end
-    if t == "number" or t == "string" or t == "boolean" then return v end
-    if t == "table" then
-        local o = {__t="T"}
-        for k, vv in pairs(v) do o[tostring(k)] = ser(vv, d+1) end
-        return o
-    end
-    return {__t="skip", ty=t}
+---------------------------------------------------------------- CLASSIFY + PROCESS
+local FX = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true }
+local kindCache = {}
+local function kindOf(inst)
+	local cn = inst.ClassName
+	local k = kindCache[cn]
+	if k == nil then
+		k = false
+		if cn == "Terrain" then k = false
+		elseif inst:IsA("BasePart") then k = "part"
+		elseif inst:IsA("Decal") then k = "decal" -- Decal + Texture
+		elseif cn == "SurfaceAppearance" then k = "sa"
+		elseif cn == "SpecialMesh" then k = "smesh"
+		elseif cn == "Shirt" or cn == "Pants" or cn == "ShirtGraphic" then k = "cloth"
+		elseif FX[cn] then k = "fx"
+		elseif cn == "Highlight" then k = "hl"
+		elseif inst:IsA("PostEffect") then k = "post"
+		elseif inst:IsA("Light") then k = "light"
+		elseif cn == "TextLabel" or cn == "TextButton" or cn == "TextBox" then k = "text"
+		end
+		kindCache[cn] = k
+	end
+	return k
 end
 
-local function findInstanceByPath(path)
-    local cur = game
-    for p in string.gmatch(path, "[^%.]+") do
-        cur = cur:FindFirstChild(p)
-        if not cur then return nil end
-    end
-    return cur
+local function clayPart(p)
+	local ch = false
+	if p.Material ~= SMOOTH then save("clay", p, "Material", p.Material) p.Material = SMOOTH ch = true end
+	if p.Reflectance ~= 0 then save("clay", p, "Reflectance", p.Reflectance) p.Reflectance = 0 ch = true end
+	if p.MaterialVariant ~= "" then
+		save("clay", p, "MaterialVariant", p.MaterialVariant)
+		trySet(p, "MaterialVariant", "") ch = true
+	end
+	local isMesh = p.ClassName == "MeshPart"
+	local textured = false
+	if isMesh and CFG.StripTextures and p.TextureID ~= "" then
+		save("clay", p, "TextureID", p.TextureID)
+		trySet(p, "TextureID", "")
+		textured = true ch = true
+	end
+	if not tinted[p] then
+		tinted[p] = true
+		local c = p.Color
+		save("clay", p, "Color", c)
+		if isMesh and (textured or p:FindFirstChildOfClass("SurfaceAppearance")) then
+			local _, s = c:ToHSV()
+			if s < 0.12 then c = PALETTE[hashStr(p.MeshId) % #PALETTE + 1] end
+		end
+		p.Color = tint(c)
+		ch = true
+	end
+	return ch
 end
 
-local function findInstanceNear(pos, name, className)
-    if not pos then return nil end
-    local target = Vector3.new(pos[1], pos[2], pos[3])
-    local best, bestDist = nil, math.huge
-    for _, m in ipairs(Workspace:GetDescendants()) do
-        if m.Name == name and m.ClassName == className then
-            local prim = m:IsA("BasePart") and m or (m.PrimaryPart or m:FindFirstChildWhichIsA("BasePart"))
-            if prim then
-                local d = (prim.Position - target).Magnitude
-                if d < bestDist and d <= CONFIG.MatchRadius then best, bestDist = m, d end
-            end
-        end
-    end
-    return best
+local function boostPart(p)
+	local ch = false
+	if p.ClassName == "MeshPart" and p.RenderFidelity ~= Enum.RenderFidelity.Performance then
+		save("boost", p, "RenderFidelity", p.RenderFidelity)
+		trySet(p, "RenderFidelity", Enum.RenderFidelity.Performance) ch = true
+	end
+	return ch
 end
 
-local function deser(v)
-    if type(v) ~= "table" then return v end
-    if v.__t == "V3"   then return Vector3.new(v.X, v.Y, v.Z) end
-    if v.__t == "CF"   then return CFrame.new(table.unpack(v.C)) end
-    if v.__t == "C3"   then return Color3.new(v.R, v.G, v.B) end
-    if v.__t == "U2"   then return UDim2.new(v.XS, v.XO, v.YS, v.YO) end
-    if v.__t == "Enum" then
-        local parts = {}
-        for p in string.gmatch(v.V, "[^%.]+") do table.insert(parts, p) end
-        local ok, item = pcall(function() return Enum[parts[1]][parts[2]] end)
-        return ok and item or nil
-    end
-    if v.__t == "Inst" then
-        local byPath = findInstanceByPath(v.P)
-        if byPath then return byPath end
-        if v.Pos then
-            local byNear = findInstanceNear(v.Pos, v.Name, v.ClassName)
-            if byNear then return byNear end
-            Log:add("⚠️ หา instance '"..tostring(v.Name).."' ไม่เจอ", "warning")
-        end
-        return nil
-    end
-    if v.__t == "T" then
-        local o = {}
-        for k, vv in pairs(v) do if k ~= "__t" then o[k] = deser(vv) end end
-        return o
-    end
-    return nil
+-- VFX -> flat plasticine (no glow, single color, solid beams/trails)
+local function clayFX(inst, cn)
+	if fxDone[inst] then return false end
+	fxDone[inst] = true
+	if cn == "ParticleEmitter" then
+		save("fx", inst, "Color", inst.Color) inst.Color = flatSeq(inst.Color)
+		save("fx", inst, "LightEmission", inst.LightEmission) inst.LightEmission = 0
+	elseif cn == "Trail" or cn == "Beam" then
+		save("fx", inst, "Color", inst.Color) inst.Color = flatSeq(inst.Color)
+		save("fx", inst, "LightEmission", inst.LightEmission) inst.LightEmission = 0
+		save("fx", inst, "Texture", inst.Texture) inst.Texture = ""
+	elseif cn == "Fire" then
+		save("fx", inst, "Color", inst.Color) inst.Color = tint(inst.Color)
+		save("fx", inst, "SecondaryColor", inst.SecondaryColor) inst.SecondaryColor = tint(inst.SecondaryColor)
+	elseif cn == "Smoke" then
+		save("fx", inst, "Color", inst.Color) inst.Color = tint(inst.Color)
+	elseif cn == "Sparkles" then
+		save("fx", inst, "SparkleColor", inst.SparkleColor) inst.SparkleColor = tint(inst.SparkleColor)
+	end
+	return true
 end
 
--- ============================================================
--- 🎬 Action Control
--- ============================================================
-local function fireAction(action)
-    local remote = findInstanceByPath(action.RemotePath)
-    if not remote then Log:add("❌ remote หาย: "..action.RemotePath, "danger") return false end
-    local ok, err = pcall(function()
-        if remote:IsA("RemoteEvent") then remote:FireServer(table.unpack(action.Args))
-        else remote:InvokeServer(table.unpack(action.Args)) end
-    end)
-    if not ok then Log:add("❌ fire error: "..tostring(err), "danger") end
-    return ok
+local function procAll(inst)
+	local k = kindOf(inst)
+	if not k then return false end
+	local ch = false
+	if k == "part" then
+		if ON.Clay and clayPart(inst) then ch = true end
+		if ON.Boost and boostPart(inst) then ch = true end
+		if ON.NoShadow and inst.CastShadow then
+			save("shadow", inst, "CastShadow", true)
+			inst.CastShadow = false ch = true
+		end
+	elseif k == "decal" then
+		if ON.Clay and CFG.StripTextures and inst.Transparency < 1
+			and not (CFG.KeepFaces and inst.Name:lower() == "face") then
+			save("clay", inst, "Transparency", inst.Transparency)
+			inst.Transparency = 1 ch = true
+		end
+	elseif k == "sa" then
+		if ON.Clay and CFG.StripTextures and inst.Parent then
+			save("clay", inst, "Parent", inst.Parent)
+			inst.Parent = nil ch = true
+		end
+	elseif k == "smesh" then
+		if ON.Clay and CFG.StripTextures and inst.TextureId ~= "" then
+			save("clay", inst, "TextureId", inst.TextureId)
+			inst.TextureId = "" ch = true
+		end
+	elseif k == "cloth" then
+		if ON.Clay and CFG.StripClothing and inst.Parent then
+			save("clay", inst, "Parent", inst.Parent)
+			inst.Parent = nil ch = true
+		end
+	elseif k == "fx" then
+		local cn = inst.ClassName
+		if MODE.VFX == "hide" then
+			if inst.Enabled then
+				save("fx", inst, "Enabled", true)
+				inst.Enabled = false ch = true
+			end
+		elseif MODE.VFX == "clay" then
+			if clayFX(inst, cn) then ch = true end
+		end
+		if ON.Boost and cn == "ParticleEmitter" and inst.Rate > CFG.VFXRateCap then
+			save("boost", inst, "Rate", inst.Rate)
+			inst.Rate = CFG.VFXRateCap ch = true
+		end
+	elseif k == "hl" or k == "post" then
+		if ON.Boost and inst.Enabled then
+			save("boost", inst, "Enabled", true)
+			inst.Enabled = false ch = true
+		end
+	elseif k == "light" then
+		if ON.NoShadow and inst.Shadows then
+			save("shadow", inst, "Shadows", true)
+			inst.Shadows = false ch = true
+		end
+		if ON.Dim and dimmed[inst] ~= CFG.DimLevel then
+			if not orig.dim[inst] then save("dim", inst, "Brightness", inst.Brightness) end
+			inst.Brightness = orig.dim[inst].Brightness * CFG.DimLevel
+			dimmed[inst] = CFG.DimLevel ch = true
+		end
+	elseif k == "text" then
+		if gui and inst:IsDescendantOf(gui) then return false end -- never touch our own panel
+		if ON.Font and FONTMODE then
+			if FONTMODE == "face" then
+				if inst.FontFace.Family ~= FONT.Family then
+					save("font", inst, "FontFace", inst.FontFace)
+					inst.FontFace = FONT ch = true
+				end
+			elseif inst.Font ~= Enum.Font.Arcade then
+				save("font", inst, "Font", inst.Font)
+				inst.Font = Enum.Font.Arcade ch = true
+			end
+		end
+		if CFG.FontScale ~= 1 and not inst.TextScaled
+			and not (CoreGui and not CFG.ScaleCoreGui and inst:IsDescendantOf(CoreGui)) then
+			local s = sized[inst]
+			if s and inst.TextSize ~= s.applied then s = nil end -- the game changed it: new base
+			if not s or s.scale ~= CFG.FontScale then
+				local base = s and s.base or inst.TextSize
+				if not orig.fsize[inst] then save("fsize", inst, "TextSize", base) end
+				local want = math.clamp(math.floor(base * CFG.FontScale + 0.5), 6, 100)
+				inst.TextSize = want
+				sized[inst] = { base = base, applied = want, scale = CFG.FontScale }
+				ch = true
+			end
+		end
+	end
+	return ch
 end
 
-function Macro:StartRecording()
-    if not GlobalHookOK and not hookAll(true) then return end
-    self.Actions, self.StartTime, self.Recording = {}, tick(), true
-    Log:add("⏺ เริ่มบันทึก", "success")
-    -- 🔥 ซ่อน UI อัตโนมัติเพื่อไม่ให้บังหน้าจอตอนวางแท่น
-    if UI.Minimize then UI.Minimize() end
+---------------------------------------------------------------- ENVIRONMENT
+local function envSet(list, obj, prop, val, hidden)
+	local ok, cur = pcall(function()
+		if hidden then return (gethiddenproperty(obj, prop)) end
+		return obj[prop]
+	end)
+	if not ok then return end
+	list[#list + 1] = { obj, prop, cur, hidden }
+	pcall(function()
+		if hidden then sethiddenproperty(obj, prop, val) else obj[prop] = val end
+	end)
+end
+local function envRestore(list)
+	for i = #list, 1, -1 do
+		local e = list[i]
+		pcall(function()
+			if e[4] then sethiddenproperty(e[1], e[2], e[3]) else e[1][e[2]] = e[3] end
+		end)
+		list[i] = nil
+	end
+end
+local function terrain() return workspace:FindFirstChildOfClass("Terrain") end
+
+-- BOOST (render settings, not lighting looks)
+local envBoost = {}
+local function boostEnv(on)
+	if on then
+		local r
+		pcall(function() r = settings().Rendering end)
+		if r then
+			envSet(envBoost, r, "QualityLevel", Enum.QualityLevel.Level01)
+			envSet(envBoost, r, "MeshPartDetailLevel", Enum.MeshPartDetailLevel.Level04)
+		end
+		envSet(envBoost, Lighting, "EnvironmentSpecularScale", 0)
+		envSet(envBoost, Lighting, "Technology", Enum.Technology.Compatibility, true)
+		envSet(envBoost, MaterialService, "Use2022Materials", false)
+		local t = terrain()
+		if t then
+			envSet(envBoost, t, "WaterWaveSize", 0)
+			envSet(envBoost, t, "WaterWaveSpeed", 0)
+			envSet(envBoost, t, "WaterReflectance", 0)
+			envSet(envBoost, t, "Decoration", false, true)
+		end
+		for _, d in ipairs(Lighting:GetDescendants()) do
+			if d:IsA("PostEffect") then envSet(envBoost, d, "Enabled", false) end
+		end
+		if CFG.FPSCap > 0 and setfpscap then pcall(setfpscap, CFG.FPSCap) end
+	else
+		envRestore(envBoost)
+		if CFG.FPSCap > 0 and setfpscap then pcall(setfpscap, 0) end
+	end
 end
 
-function Macro:StopRecording()
-    self.Recording = false
-    local c = self:CountByType()
-    local parts = {}
-    for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-        if (c[t] or 0) > 0 then table.insert(parts, t..":"..c[t]) end
-    end
-    Log:add(string.format("⏹ หยุด — %d actions (%s)", #self.Actions, table.concat(parts, " ")), "info")
+-- CLAY terrain + water
+local terrainSaved, waterSaved = {}, nil
+local function clayEnv(on)
+	local t = terrain()
+	if not t then return end
+	if on then
+		for _, m in ipairs(Enum.Material:GetEnumItems()) do
+			pcall(function()
+				local c = t:GetMaterialColor(m)
+				terrainSaved[m] = c
+				t:SetMaterialColor(m, tint(c))
+			end)
+		end
+		pcall(function() waterSaved = t.WaterColor t.WaterColor = tint(t.WaterColor) end)
+	else
+		for m, c in pairs(terrainSaved) do pcall(function() t:SetMaterialColor(m, c) end) end
+		terrainSaved = {}
+		if waterSaved then pcall(function() t.WaterColor = waterSaved end) waterSaved = nil end
+	end
 end
 
-function Macro:CountByType()
-    local c = {}
-    for _, a in ipairs(self.Actions) do c[a.Type] = (c[a.Type] or 0) + 1 end
-    return c
+-- SHADOW / FOG / CLAY SKY  (always rebuilt together so they never fight each other)
+local envShadow, envFog, envSky = {}, {}, {}
+local SKYFACES = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" }
+local OWN_SKY, OWN_ATMO = "ClayBoostSky", "ClayBoostAtmo"
+
+local function lightEnv()
+	envRestore(envSky) envRestore(envFog) envRestore(envShadow)
+	for _, n in ipairs({ OWN_SKY, OWN_ATMO }) do
+		local o = Lighting:FindFirstChild(n)
+		if o then o:Destroy() end
+	end
+	if ON.NoShadow then
+		envSet(envShadow, Lighting, "GlobalShadows", false)
+		envSet(envShadow, Lighting, "ShadowSoftness", 0)
+	end
+	if ON.NoFog then
+		envSet(envFog, Lighting, "FogEnd", 1e8)
+		for _, a in ipairs(Lighting:GetChildren()) do
+			if a:IsA("Atmosphere") then
+				envSet(envFog, a, "Density", 0)
+				envSet(envFog, a, "Haze", 0)
+				envSet(envFog, a, "Glare", 0)
+			end
+		end
+	end
+	if ON.Sky then
+		local skies = {}
+		for _, c in ipairs(Lighting:GetChildren()) do
+			if c:IsA("Sky") then skies[#skies + 1] = c end
+		end
+		if #skies == 0 then
+			local s = Instance.new("Sky")
+			s.Name = OWN_SKY
+			s.Parent = Lighting
+			skies[1] = s
+		end
+		for _, s in ipairs(skies) do
+			for _, p in ipairs(SKYFACES) do envSet(envSky, s, p, "") end
+			envSet(envSky, s, "StarCount", 0)
+			envSet(envSky, s, "CelestialBodiesShown", false)
+		end
+		local atmo = Lighting:FindFirstChildOfClass("Atmosphere")
+		if not atmo then
+			atmo = Instance.new("Atmosphere")
+			atmo.Name = OWN_ATMO
+			atmo.Parent = Lighting
+		end
+		local sc = CFG.SkyColor
+		envSet(envSky, atmo, "Color", sc)
+		envSet(envSky, atmo, "Decay", sc:Lerp(Color3.new(0, 0, 0), 0.25))
+		envSet(envSky, atmo, "Density", CFG.SkyDensity)
+		envSet(envSky, atmo, "Haze", 0)
+		envSet(envSky, atmo, "Glare", 0)
+		local t = terrain()
+		local clouds = t and t:FindFirstChildOfClass("Clouds")
+		if clouds then envSet(envSky, clouds, "Color", Color3.fromRGB(245, 245, 250)) end
+	end
+end
+local scheduleLight = debounce(lightEnv, 0.3)
+
+-- keeps shadow/fog off even if the game sets them again
+local function enforce()
+	if ON.NoShadow and Lighting.GlobalShadows then pcall(function() Lighting.GlobalShadows = false end) end
+	if ON.NoFog and Lighting.FogEnd < 1e7 then pcall(function() Lighting.FogEnd = 1e8 end) end
 end
 
-function Macro:Play(speedMul)
-    speedMul = speedMul or 1
-    if self.Playing then Log:add("⚠️ กำลังเล่น", "warning") return end
-    if #self.Actions == 0 then Log:add("❌ ไม่มี action", "warning") return end
-    local filtered = {}
-    for _, a in ipairs(self.Actions) do
-        if self.Filter[a.Type] ~= false then table.insert(filtered, a) end
-    end
-    if #filtered == 0 then Log:add("❌ filter ปิดทั้งหมด", "warning") return end
-    
-    self.Playing = true
-    self.PlayProgress, self.PlayTotal = 0, #filtered
-    Log:add(string.format("▶ %d/%d @ %.1fx", #filtered, #self.Actions, speedMul), "success")
-    
-    if UI.Minimize then UI.Minimize() end -- ซ่อน UI ตอนเล่นด้วย
-
-    task.spawn(function()
-        local startT, errors = tick(), 0
-        for i, a in ipairs(filtered) do
-            if not self.Playing then break end
-            local target, elapsed = a.Time / speedMul, tick() - startT
-            if target > elapsed then task.wait(target - elapsed) end
-            if not self.Playing then break end
-            
-            local ok = pcall(function()
-                local liveArgs = {}
-                for _, arg in ipairs(a.Args) do table.insert(liveArgs, deser(arg)) end
-                fireAction({ RemotePath = a.RemotePath, Args = liveArgs })
-            end)
-            if not ok then errors = errors + 1 end
-            self.PlayProgress = i
-        end
-        self.Playing = false
-        self.PlayProgress = 0
-        Log:add(string.format("✅ เสร็จ (errors: %d)", errors), errors == 0 and "success" or "warning")
-    end)
+-- DIM LIGHT (tracks games that animate Brightness / Ambient, e.g. day-night cycles)
+local DIMP = { "Brightness", "Ambient", "OutdoorAmbient" }
+local dim = { on = false, base = {}, last = {} }
+local function same(a, b)
+	if typeof(a) == "Color3" then
+		return math.abs(a.R - b.R) < 0.012 and math.abs(a.G - b.G) < 0.012 and math.abs(a.B - b.B) < 0.012
+	end
+	return math.abs(a - b) < 0.002
+end
+local function dimScale(v)
+	if typeof(v) == "Color3" then return Color3.new(v.R * CFG.DimLevel, v.G * CFG.DimLevel, v.B * CFG.DimLevel) end
+	return v * CFG.DimLevel
+end
+local function dimTick()
+	if not dim.on then return end
+	for _, p in ipairs(DIMP) do
+		local cur = Lighting[p]
+		if not dim.last[p] or not same(cur, dim.last[p]) then
+			dim.base[p] = cur
+			local v = dimScale(cur)
+			dim.last[p] = v
+			Lighting[p] = v
+		end
+	end
+end
+local DIM_NAME = "ClayBoostDim"
+local function dimApply(on)
+	pcall(function() RunService:UnbindFromRenderStep(DIM_NAME) end)
+	if dim.on then
+		for p, b in pairs(dim.base) do pcall(function() Lighting[p] = b end) end
+	end
+	dim.on, dim.base, dim.last = false, {}, {}
+	if on then
+		dim.on = true
+		dimTick()
+		RunService:BindToRenderStep(DIM_NAME, Enum.RenderPriority.Last.Value, dimTick)
+	end
 end
 
--- ============================================================
--- 💾 Save / Load
--- ============================================================
-function Macro:SaveNamed(name)
-    if not has_fs then return Log:add("❌ writefile ใช้ไม่ได้", "danger") end
-    if #self.Actions == 0 then return Log:add("❌ ไม่มี action", "warning") end
-    name = name or ("Macro_"..os.date("%H%M%S"))
-    local actions = {}
-    for _, a in ipairs(self.Actions) do
-        local sargs = {}
-        for _, arg in ipairs(a.Args) do table.insert(sargs, ser(arg)) end
-        table.insert(actions, {Time=a.Time, Type=a.Type, RemotePath=a.RemotePath, Args=sargs})
-    end
-    self.Macros[name] = {
-        actions = actions,
-        date = os.date("%Y-%m-%d %H:%M"),
-        count = #actions,
-        counts = self:CountByType(),
-    }
-    self:_persist()
-    Log:add("💾 บันทึก '"..name.."'", "success")
+---------------------------------------------------------------- STRETCHED SCREEN
+local STRETCH_NAME = "ClayBoostStretch"
+local function stretch(on)
+	pcall(function() RunService:UnbindFromRenderStep(STRETCH_NAME) end)
+	if on then
+		RunService:BindToRenderStep(STRETCH_NAME, Enum.RenderPriority.Camera.Value + 1, function()
+			local cam = workspace.CurrentCamera
+			if cam then
+				cam.CFrame = cam.CFrame * CFrame.new(0, 0, 0, 1, 0, 0, 0, CFG.StretchValue, 0, 0, 0, 1)
+			end
+		end)
+	end
 end
 
-function Macro:LoadNamed(name)
-    local m = self.Macros[name]
-    if not m then return Log:add("❌ ไม่พบ '"..name.."'", "danger") end
-    self.Actions = {}
-    for _, a in ipairs(m.actions) do
-        local dargs = {}
-        for _, arg in ipairs(a.Args) do table.insert(dargs, deser(arg)) end
-        table.insert(self.Actions, {Time=a.Time, Type=a.Type or "Place", RemotePath=a.RemotePath, Args=dargs})
-    end
-    Log:add("📂 โหลด '"..name.."'", "info")
+---------------------------------------------------------------- LOADING SYSTEM (job queue)
+local jobs, gen = {}, 0
+local pend, ph, pt = {}, 1, 0
+local STAGES = 5
+local loaded = false
+
+local function addJob(label, stage, list, fn, done, isRestore)
+	jobs[#jobs + 1] = {
+		label = label, stage = stage, list = list, n = #list, i = 1,
+		fn = fn, done = done, gen = (not isRestore) and gen or nil,
+	}
 end
 
-function Macro:DeleteNamed(name)
-    if self.Macros[name] then
-        self.Macros[name] = nil
-        self:_persist()
-        Log:add("🗑 ลบ '"..name.."'", "info")
-    end
+local function guiRoots()
+	local list = {}
+	local function add(root)
+		if root then
+			local ok, d = pcall(function() return root:GetDescendants() end)
+			if ok then for _, v in ipairs(d) do list[#list + 1] = v end end
+		end
+	end
+	add(LP:FindFirstChildOfClass("PlayerGui"))
+	if CoreGui then add(CoreGui) end
+	return list
 end
 
-function Macro:_persist()
-    if not has_fs then return end
-    pcall(writefile, CONFIG.SaveFile, HttpService:JSONEncode({version=4.3, macros=self.Macros}))
+-- small targeted job (only instances of the given kinds) - no full reload needed
+local function kindJob(label, kinds, withGui)
+	local list = {}
+	for _, d in ipairs(workspace:GetDescendants()) do
+		if kinds[kindOf(d)] then list[#list + 1] = d end
+	end
+	if withGui then
+		for _, d in ipairs(guiRoots()) do
+			if kinds[kindOf(d)] then list[#list + 1] = d end
+		end
+	end
+	addJob(label, nil, list, procAll, nil, true)
 end
 
-function Macro:LoadAll()
-    if not has_fs or not isfile(CONFIG.SaveFile) then return end
-    local ok, data = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG.SaveFile))
-    if ok and data and data.macros then
-        self.Macros = data.macros
-        local n = 0; for _ in pairs(self.Macros) do n = n + 1 end
-        Log:add("📂 โหลด "..n.." macro", "info")
-    end
+local function addVerify(pass, g, list)
+	local fixes = 0
+	addJob("Verify " .. pass, 5, list, function(inst)
+		if procAll(inst) then fixes += 1 end
+	end, function()
+		if g ~= gen then return end
+		if fixes > 0 and pass < 2 then addVerify(pass + 1, g, workspace:GetDescendants()) else loaded = true end
+	end)
 end
 
--- ============================================================
--- 🧩 UI PRIMITIVES
--- ============================================================
-local function mkBtn(parent, text, color, onClick)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(1, 0, 0, 38)
-    b.BackgroundColor3 = color or Theme.Card2
-    b.Text = ""
-    b.AutoButtonColor = false
-    b.Parent = parent
-    corner(b, 8)
-    local s = stroke(b, Theme.Border, 1)
-    local lbl = Instance.new("TextLabel")
-    lbl.Size = UDim2.fromScale(1, 1)
-    lbl.BackgroundTransparency = 1
-    lbl.Text = text
-    lbl.TextColor3 = Theme.Text
-    lbl.Font, lbl.TextSize = Enum.Font.GothamBold, 13
-    lbl.Parent = b
-    b.MouseEnter:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color:Lerp(Color3.new(1,1,1), 0.15)})
-        tw(s, 0.15, {Color = Theme.BorderLit})
-    end)
-    b.MouseLeave:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color})
-        tw(s, 0.15, {Color = Theme.Border})
-    end)
-    if onClick then b.MouseButton1Click:Connect(onClick) end
-    return b, lbl
+local function startLoad()
+	gen += 1
+	local g = gen
+	loaded = false
+	local all = workspace:GetDescendants() -- one big list, reused by every stage
+	local models = {}
+	addJob("Scan", 1, all, function(inst)
+		if inst.ClassName == "Humanoid" and inst.Parent then models[inst.Parent] = true end
+	end, function()
+		if g ~= gen then return end
+		for _, pl in ipairs(Players:GetPlayers()) do
+			if pl.Character then models[pl.Character] = true end
+		end
+		local chars = {}
+		for m in pairs(models) do
+			for _, d in ipairs(m:GetDescendants()) do chars[#chars + 1] = d end
+		end
+		addJob("Players + NPC", 2, chars, procAll)
+		addJob("UI / Font", 3, guiRoots(), procAll)
+		addJob("World", 4, all, procAll, function()
+			if g ~= gen then return end
+			addVerify(1, g, all)
+		end)
+	end)
 end
 
-local function mkIconBtn(parent, icon, color, onClick, size)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.fromOffset(size or 32, size or 32)
-    b.BackgroundColor3 = color or Theme.Card2
-    b.Text = icon
-    b.TextColor3 = Theme.Text
-    b.Font, b.TextSize = Enum.Font.GothamBold, 16
-    b.AutoButtonColor = false
-    b.Parent = parent
-    corner(b, (size or 32)/2)
-    local s = stroke(b, Theme.Border, 1)
-    b.MouseEnter:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color:Lerp(Color3.new(1,1,1), 0.2), Size = UDim2.fromOffset((size or 32)+2, (size or 32)+2)})
-    end)
-    b.MouseLeave:Connect(function()
-        tw(b, 0.15, {BackgroundColor3 = color, Size = UDim2.fromOffset(size or 32, size or 32)})
-    end)
-    if onClick then b.MouseButton1Click:Connect(onClick) end
-    return b
+local function restoreCat(cat)
+	local old = orig[cat]
+	orig[cat] = weak()
+	local list = {}
+	for inst in pairs(old) do list[#list + 1] = inst end
+	addJob("Restore " .. cat, nil, list, function(inst)
+		local o = old[inst]
+		if not o then return end
+		if cat == "clay" then tinted[inst] = nil
+		elseif cat == "fx" then fxDone[inst] = nil
+		elseif cat == "fsize" then sized[inst] = nil
+		elseif cat == "dim" then dimmed[inst] = nil end
+		for k, v in pairs(o) do trySet(inst, k, v) end
+	end, nil, true)
 end
 
-local function mkCard(parent, height)
-    local c = Instance.new("Frame")
-    c.Size = UDim2.new(1, 0, 0, height or 100)
-    c.BackgroundColor3 = Theme.Card
-    c.BorderSizePixel = 0
-    c.Parent = parent
-    corner(c, 12)
-    stroke(c, Theme.Border, 1)
-    return c
+local function step(budget)
+	local t0 = os.clock()
+	while true do
+		local j = jobs[1]
+		if not j then break end
+		if j.gen and j.gen ~= gen then
+			table.remove(jobs, 1) -- stale job from an older load
+		else
+			local list, fn, i, n = j.list, j.fn, j.i, j.n
+			local timeout = false
+			while i <= n do
+				local inst = list[i]
+				i += 1
+				pcall(fn, inst)
+				if i % 24 == 0 and os.clock() - t0 > budget then timeout = true break end
+			end
+			j.i = i
+			if timeout then return end
+			table.remove(jobs, 1)
+			if j.done then pcall(j.done) end
+			if os.clock() - t0 > budget then return end
+		end
+	end
+	local c = 0
+	while ph <= pt do
+		local inst = pend[ph]
+		pend[ph] = nil
+		ph += 1
+		if inst and inst.Parent then pcall(procAll, inst) end
+		c += 1
+		if c % 24 == 0 and os.clock() - t0 > budget then return end
+	end
+	ph, pt = 1, 0
 end
 
-local function mkLabel(parent, text, props)
-    local l = Instance.new("TextLabel")
-    l.BackgroundTransparency = 1
-    l.Text = text or ""
-    l.TextColor3 = Theme.TextDim
-    l.Font, l.TextSize = Enum.Font.GothamBold, 12
-    l.TextXAlignment = Enum.TextXAlignment.Left
-    l.TextWrapped = true
-    l.Parent = parent
-    for k, v in pairs(props or {}) do l[k] = v end
-    return l
+local function onAdded(inst)
+	if kindOf(inst) then pt += 1 pend[pt] = inst end
 end
 
-local function mkCheck(parent, text, typeColor, getState, setState)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.new(0.5, -4, 0, 30)
-    b.BackgroundColor3 = Theme.Card2
-    b.Text = ""
-    b.AutoButtonColor = false
-    b.Parent = parent
-    corner(b, 8)
-    local s = stroke(b, Theme.Border, 1)
-    local box = Instance.new("Frame")
-    box.Size, box.Position = UDim2.fromOffset(16, 16), UDim2.fromOffset(8, 7)
-    box.BackgroundColor3 = typeColor
-    box.BorderSizePixel = 0
-    box.Parent = b
-    corner(box, 4)
-    local tick = Instance.new("TextLabel")
-    tick.Size = UDim2.fromScale(1, 1)
-    tick.BackgroundTransparency, tick.Text = 1, "✓"
-    tick.TextColor3, tick.Font, tick.TextSize = Color3.new(1,1,1), Enum.Font.GothamBold, 12
-    tick.Parent = box
-    local lbl = Instance.new("TextLabel")
-    lbl.Size, lbl.Position = UDim2.new(1, -28, 1, 0), UDim2.fromOffset(28, 0)
-    lbl.BackgroundTransparency, lbl.Text = 1, text
-    lbl.TextColor3, lbl.Font, lbl.TextSize = Theme.Text, Enum.Font.GothamBold, 11
-    lbl.TextXAlignment = Enum.TextXAlignment.Left
-    lbl.Parent = b
-    local function refresh()
-        local st = getState()
-        tick.Visible = st
-        box.BackgroundTransparency = st and 0 or 0.6
-        tw(b, 0.15, {BackgroundColor3 = st and Theme.CardHover or Theme.Card2})
-    end
-    b.MouseButton1Click:Connect(function() setState(not getState()); refresh() end)
-    b.MouseEnter:Connect(function() tw(s, 0.15, {Color = Theme.BorderLit}) end)
-    b.MouseLeave:Connect(function() tw(s, 0.15, {Color = Theme.Border}) end)
-    refresh()
-    return b
+-- font size: only text instances, debounced so tapping +/- fast does not stack work
+local applyFontSize = debounce(function()
+	if CFG.FontScale == 1 then restoreCat("fsize") return end
+	kindJob("Font size", { text = true }, true)
+end, 0.5)
+local applyDimObjects = debounce(function()
+	if ON.Dim then kindJob("Dim", { light = true }) end
+end, 0.5)
+
+---------------------------------------------------------------- UI
+local function mk(cls, props, parent)
+	local o = Instance.new(cls)
+	for k, v in pairs(props) do o[k] = v end
+	if FONTMODE and (cls == "TextLabel" or cls == "TextButton") then
+		if FONTMODE == "face" then o.FontFace = FONT else o.Font = Enum.Font.Arcade end
+	end
+	o.Parent = parent
+	return o
+end
+local function corner(o, r) mk("UICorner", { CornerRadius = UDim.new(0, r or 6) }, o) end
+
+local BG, OFFC, ONC = Color3.fromRGB(28, 28, 34), Color3.fromRGB(70, 70, 80), Color3.fromRGB(90, 190, 90)
+local WHITE = Color3.new(1, 1, 1)
+local LABEL = {
+	Clay = "Clay", Boost = "Boost", Font = "Font", Stretch = "Stretch",
+	NoShadow = "No Shadow", Dim = "Dim Light", NoFog = "No Fog", Sky = "Clay Sky",
+}
+local ORDER = { "Clay", "Boost", "Font", "Stretch", "NoShadow", "Dim", "NoFog", "Sky" }
+local toggles, vfxBtn = {}, nil
+local function refreshToggles()
+	for key, b in pairs(toggles) do
+		b.Text = LABEL[key] .. (ON[key] and ": ON" or ": OFF")
+		b.BackgroundColor3 = ON[key] and ONC or OFFC
+	end
+	if vfxBtn then
+		vfxBtn.Text = "VFX: " .. MODE.VFX:upper()
+		vfxBtn.BackgroundColor3 = (MODE.VFX == "clay" and ONC) or (MODE.VFX == "hide" and Color3.fromRGB(190, 120, 60)) or OFFC
+	end
 end
 
--- ============================================================
--- 🖼️ MAIN UI
--- ============================================================
-local function createUI()
-    if UI.gui then UI.gui:Destroy() end
-    local parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
-    local gui = Instance.new("ScreenGui")
-    gui.Name, gui.ResetOnSpawn = "TowerMacro", false
-    gui.IgnoreGuiInset, gui.DisplayOrder = true, 9998
-    gui.Parent = parent
-    UI.gui = gui
-
-    local f = Instance.new("Frame")
-    f.Size, f.Position = UDim2.fromOffset(380, 600), UDim2.new(0.5, -190, 0.5, -300)
-    f.BackgroundColor3, f.BorderSizePixel = Theme.Bg, 0
-    f.Active, f.Parent = true, gui
-    f.BackgroundTransparency = 1
-    corner(f, 16)
-    stroke(f, Theme.Border, 1.5)
-
-    -- Responsive Scale
-    local scale = Instance.new("UIScale")
-    scale.Parent = f
-    local function updateScale()
-        local vp = Workspace.CurrentCamera.ViewportSize
-        local s = math.min(vp.X / 500, vp.Y / 700)
-        scale.Scale = math.min(s, 1)
-    end
-    Workspace.CurrentCamera:GetPropertyChangedSignal("ViewportSize"):Connect(updateScale)
-    updateScale()
-
-    f.Size = UDim2.fromOffset(340, 540)
-    tw(f, 0.3, {Size = UDim2.fromOffset(380, 600), BackgroundTransparency = 0}, Enum.EasingStyle.Back)
-
-    -- Header
-    local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, 56)
-    header.BackgroundColor3, header.BorderSizePixel = Theme.AccentDark, 0
-    header.Parent = f
-    corner(header, 16)
-    local mask = Instance.new("Frame")
-    mask.Size = UDim2.new(1, 0, 0, 16)
-    mask.Position = UDim2.new(0, 0, 1, -16)
-    mask.BackgroundColor3 = Theme.AccentDark
-    mask.BorderSizePixel = 0
-    mask.Parent = header
-    gradient(header, Color3.fromRGB(70, 35, 140), Color3.fromRGB(50, 25, 100), 0)
-
-    local shine = Instance.new("Frame")
-    shine.Size = UDim2.new(1, 0, 0, 2)
-    shine.Position = UDim2.new(0, 0, 0, 0)
-    shine.BackgroundColor3 = Theme.AccentLit
-    shine.BorderSizePixel, shine.BackgroundTransparency = 0, 0.4
-    shine.Parent = header
-    corner(shine, 2)
-
-    local titleLbl = Instance.new("TextLabel")
-    titleLbl.Size = UDim2.new(1, -120, 1, 0)
-    titleLbl.Position = UDim2.fromOffset(16, 0)
-    titleLbl.BackgroundTransparency = 1
-    titleLbl.Text = "🎯  TOWER MACRO"
-    titleLbl.TextColor3 = Theme.Text
-    titleLbl.Font, titleLbl.TextSize = Enum.Font.GothamBold, 17
-    titleLbl.TextXAlignment = Enum.TextXAlignment.Left
-    titleLbl.Parent = header
-
-    -- Minimize Button
-    local minBtn = mkIconBtn(header, "—", Color3.fromRGB(200, 150, 60), function()
-        if UI.Minimize then UI.Minimize() end
-    end, 34)
-    minBtn.Position = UDim2.new(1, -84, 0, 11)
-
-    -- Close Button
-    local closeBtn = mkIconBtn(header, "×", Color3.fromRGB(200, 60, 60), function()
-        tw(f, 0.2, {Size = UDim2.fromOffset(340, 540), BackgroundTransparency = 1}, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
-        task.wait(0.2)
-        gui:Destroy(); UI.gui = nil
-        if UI.btn then 
-            tw(UI.btn, 0.3, {BackgroundColor3 = Theme.AccentDark})
-            gradient(UI.btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
-        end
-    end, 34)
-    closeBtn.Position = UDim2.new(1, -44, 0, 11)
-
-    local dragging, dragStart, startPos
-    header.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging, dragStart, startPos = true, input.Position, f.Position
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then dragging = false end
-            end)
-        end
-    end)
-    header.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            local d = input.Position - dragStart
-            f.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
-
-    -- ========== MINIMIZED BAR ==========
-    local minBar = Instance.new("Frame")
-    minBar.Size = UDim2.fromOffset(240, 44)
-    minBar.Position = UDim2.new(0.5, -120, 0, 20) -- Top Center
-    minBar.BackgroundColor3 = Theme.Bg
-    minBar.BackgroundTransparency = 0.1
-    minBar.Visible = false
-    minBar.Parent = gui
-    corner(minBar, 22)
-    local minBarStroke = stroke(minBar, Theme.Danger, 2)
-
-    local minText = mkLabel(minBar, "🔴 RECORDING...", {TextSize=13, TextColor3=Theme.Danger, Font=Enum.Font.GothamBold})
-    minText.Size, minText.Position = UDim2.new(1, -100, 1, 0), UDim2.fromOffset(20, 0)
-    minText.TextXAlignment = Enum.TextXAlignment.Left
-
-    local expandBtn = mkIconBtn(minBar, "⤢", Theme.Card2, function()
-        f.Visible = true
-        minBar.Visible = false
-    end, 32)
-    expandBtn.Position = UDim2.new(1, -76, 0, 6)
-
-    local stopMinBtn = mkIconBtn(minBar, "⏹", Theme.Danger, function()
-        Macro:StopRecording()
-        Macro.Playing = false
-        f.Visible = true
-        minBar.Visible = false
-    end, 32)
-    stopMinBtn.Position = UDim2.new(1, -40, 0, 6)
-
-    UI.Minimize = function()
-        f.Visible = false
-        minBar.Visible = true
-    end
-
-    -- Tabs
-    local tabBar = Instance.new("Frame")
-    tabBar.Size = UDim2.new(1, -32, 0, 44)
-    tabBar.Position = UDim2.fromOffset(16, 64)
-    tabBar.BackgroundTransparency = 1
-    tabBar.Parent = f
-    local tbl = Instance.new("UIListLayout")
-    tbl.FillDirection, tbl.Padding = Enum.FillDirection.Horizontal, UDim.new(0, 4)
-    tbl.Parent = tabBar
-
-    local tabNames = {
-        {id="Record", icon="⏺", label="RECORD"},
-        {id="Macros", icon="📂", label="MACROS"},
-        {id="Debug",  icon="🔧", label="DEBUG"},
-    }
-    local tabs = {}
-    local underline = Instance.new("Frame")
-    underline.Size = UDim2.new(0, 100, 0, 3)
-    underline.BackgroundColor3 = Theme.AccentLit
-    underline.BorderSizePixel = 0
-    underline.Parent = tabBar
-    corner(underline, 2)
-
-    for i, info in ipairs(tabNames) do
-        local tb = Instance.new("TextButton")
-        tb.Size = UDim2.new(0.333, -3, 1, -4)
-        tb.BackgroundTransparency = 1
-        tb.Text = ""
-        tb.AutoButtonColor = false
-        tb.LayoutOrder = i
-        tb.Parent = tabBar
-        local ic = Instance.new("TextLabel")
-        ic.Size = UDim2.new(1, 0, 0, 22)
-        ic.BackgroundTransparency, ic.Text = 1, info.icon
-        ic.TextColor3, ic.Font, ic.TextSize = Theme.TextDim, Enum.Font.GothamBold, 18
-        ic.Parent = tb
-        local lb = Instance.new("TextLabel")
-        lb.Size, lb.Position = UDim2.new(1, 0, 0, 14), UDim2.fromOffset(0, 24)
-        lb.BackgroundTransparency, lb.Text = 1, info.label
-        lb.TextColor3, lb.Font, lb.TextSize = Theme.TextMuted, Enum.Font.GothamBold, 9
-        lb.Parent = tb
-        tabs[info.id] = {btn = tb, icon = ic, label = lb}
-    end
-
-    local content = Instance.new("Frame")
-    content.Size = UDim2.new(1, -32, 1, -132)
-    content.Position = UDim2.fromOffset(16, 112)
-    content.BackgroundTransparency = 1
-    content.ClipsDescendants = true
-    content.Parent = f
-
-    local pages = {}
-    local currentTab = nil
-
-    local function newPage()
-        local p = Instance.new("ScrollingFrame")
-        p.Size, p.BackgroundTransparency, p.BorderSizePixel = UDim2.fromScale(1, 1), 1, 0
-        p.ScrollBarThickness, p.ScrollBarImageColor3 = 4, Theme.Accent
-        p.CanvasSize, p.AutomaticCanvasSize = UDim2.new(), Enum.AutomaticSize.Y
-        p.Visible = false
-        p.Parent = content
-        local l = Instance.new("UIListLayout")
-        l.Padding, l.SortOrder = UDim.new(0, 10), Enum.SortOrder.LayoutOrder
-        l.Parent = p
-        local pad = Instance.new("UIPadding")
-        pad.PaddingRight = UDim.new(0, 4)
-        pad.Parent = p
-        return p
-    end
-
-    local function setTab(id)
-        for n, page in pairs(pages) do
-            if n == id then
-                page.Visible = true
-                page.Position = UDim2.fromOffset(20, 0)
-                tw(page, 0.2, {Position = UDim2.fromOffset(0, 0)})
-            else
-                page.Visible = false
-            end
-        end
-        for n, t in pairs(tabs) do
-            if n == id then
-                tw(t.icon, 0.2, {TextColor3 = Theme.AccentLit})
-                tw(t.label, 0.2, {TextColor3 = Theme.AccentLit})
-            else
-                tw(t.icon, 0.2, {TextColor3 = Theme.TextDim})
-                tw(t.label, 0.2, {TextColor3 = Theme.TextMuted})
-            end
-        end
-        local target = tabs[id].btn
-        tw(underline, 0.25, {Position = UDim2.new(0, target.AbsolutePosition.X - tabBar.AbsolutePosition.X, 0, 42), Size = UDim2.new(0, target.AbsoluteSize.X, 0, 3)}, Enum.EasingStyle.Quart)
-        currentTab = id
-    end
-
-    for _, info in ipairs(tabNames) do
-        tabs[info.id].btn.MouseButton1Click:Connect(function() setTab(info.id) end)
-        pages[info.id] = newPage()
-    end
-
-    -- ========== RECORD PAGE ==========
-    local rp = pages["Record"]
-    local statusCard = mkCard(rp, 110)
-    gradient(statusCard, Theme.Card, Theme.Card2, 135)
-    local statusDot = Instance.new("Frame")
-    statusDot.Size, statusDot.Position = UDim2.fromOffset(10, 10), UDim2.fromOffset(16, 16)
-    statusDot.BackgroundColor3 = Theme.Success
-    statusDot.BorderSizePixel = 0
-    statusDot.Parent = statusCard
-    corner(statusDot, 5)
-    local statusLabel = mkLabel(statusCard, "IDLE", {TextSize=15, TextColor3=Theme.Text, Font=Enum.Font.GothamBold})
-    statusLabel.Position, statusLabel.Size = UDim2.fromOffset(36, 10), UDim2.new(1, -50, 0, 24)
-    local statusSub = mkLabel(statusCard, "Ready to record", {TextSize=11, TextColor3=Theme.TextDim})
-    statusSub.Position, statusSub.Size = UDim2.fromOffset(16, 38), UDim2.new(1, -32, 0, 18)
-
-    local statsRow = Instance.new("Frame")
-    statsRow.Size, statsRow.Position = UDim2.new(1, -32, 0, 22), UDim2.fromOffset(16, 62)
-    statsRow.BackgroundTransparency = 1
-    statsRow.Parent = statusCard
-    local sl = Instance.new("UIListLayout")
-    sl.FillDirection, sl.Padding = Enum.FillDirection.Horizontal, UDim.new(0, 6)
-    sl.Parent = statsRow
-
-    local statPills = {}
-    for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-        local pill = Instance.new("Frame")
-        pill.Size, pill.BackgroundColor3 = UDim2.new(0.25, -5, 1, 0), TYPE_COLOR[t]
-        pill.BackgroundTransparency = 0.8
-        pill.BorderSizePixel = 0
-        pill.Parent = statsRow
-        corner(pill, 6)
-        local lbl = Instance.new("TextLabel")
-        lbl.Size = UDim2.fromScale(1, 1)
-        lbl.BackgroundTransparency, lbl.Text = 1, t:sub(1,1).." 0"
-        lbl.TextColor3, lbl.Font, lbl.TextSize = TYPE_COLOR[t], Enum.Font.GothamBold, 11
-        lbl.Parent = pill
-        statPills[t] = lbl
-    end
-
-    local progressBg = Instance.new("Frame")
-    progressBg.Size, progressBg.Position = UDim2.new(1, -32, 0, 6), UDim2.fromOffset(16, 94)
-    progressBg.BackgroundColor3 = Theme.Card2
-    progressBg.BorderSizePixel = 0
-    progressBg.Parent = statusCard
-    corner(progressBg, 3)
-    local progressFill = Instance.new("Frame")
-    progressFill.Size, progressFill.BackgroundColor3 = UDim2.new(0, 0, 1, 0), Theme.Accent
-    progressFill.BorderSizePixel, progressFill.Parent = 0, progressBg
-    corner(progressFill, 3)
-    gradient(progressFill, Theme.Accent, Theme.AccentLit, 0)
-
-    local filterCard = mkCard(rp, 100)
-    local filterTitle = mkLabel(filterCard, "REPLAY FILTERS", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    filterTitle.Position, filterTitle.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 14)
-    local filterGrid = Instance.new("Frame")
-    filterGrid.Size, filterGrid.Position = UDim2.new(1, -28, 0, 60), UDim2.fromOffset(14, 30)
-    filterGrid.BackgroundTransparency = 1
-    filterGrid.Parent = filterCard
-    local fg = Instance.new("UIGridLayout")
-    fg.CellSize, fg.CellPadding = UDim2.new(0.5, -4, 0, 26), UDim2.fromOffset(8, 8)
-    fg.Parent = filterGrid
-    for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-        mkCheck(filterGrid, t, TYPE_COLOR[t],
-            function() return Macro.Filter[t] end,
-            function(v) Macro.Filter[t] = v end)
-    end
-
-    local speedCard = mkCard(rp, 78)
-    local speedTitle = mkLabel(speedCard, "SPEED", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    speedTitle.Position, speedTitle.Size = UDim2.fromOffset(14, 10), UDim2.fromOffset(50, 14)
-    local speedLbl = mkLabel(speedCard, "1.0×", {TextSize=18, TextColor3=Theme.AccentLit, Font=Enum.Font.GothamBold, TextXAlignment=Enum.TextXAlignment.Right})
-    speedLbl.Position, speedLbl.Size = UDim2.new(1, -80, 0, 6), UDim2.fromOffset(60, 24)
-
-    local sliderBg = Instance.new("Frame")
-    sliderBg.Size, sliderBg.Position = UDim2.new(1, -32, 0, 8), UDim2.fromOffset(16, 46)
-    sliderBg.BackgroundColor3, sliderBg.BorderSizePixel = Theme.Card2, 0
-    sliderBg.Parent = speedCard
-    corner(sliderBg, 4)
-    local sliderFill = Instance.new("Frame")
-    sliderFill.Size, sliderFill.BackgroundColor3 = UDim2.new(0.111, 0, 1, 0), Theme.Accent
-    sliderFill.BorderSizePixel, sliderFill.Parent = 0, sliderBg
-    corner(sliderFill, 4)
-    gradient(sliderFill, Theme.Accent, Theme.AccentLit, 0)
-    local sliderThumb = Instance.new("Frame")
-    sliderThumb.Size, sliderThumb.BackgroundColor3 = UDim2.fromOffset(16, 16), Color3.new(1,1,1)
-    sliderThumb.AnchorPoint, sliderThumb.BorderSizePixel = Vector2.new(0.5, 0.5), 0
-    sliderThumb.Position = UDim2.new(0.111, 0, 0.5, 0)
-    sliderThumb.Parent = sliderBg
-    corner(sliderThumb, 8)
-    stroke(sliderThumb, Theme.AccentLit, 2)
-
-    local speedValue = 1
-    local function setSpeed(px)
-        local rel = math.clamp((px - sliderBg.AbsolutePosition.X) / sliderBg.AbsoluteSize.X, 0, 1)
-        speedValue = math.floor((0.5 + rel * 4.5) * 10 + 0.5) / 10
-        speedLbl.Text = string.format("%.1f×", speedValue)
-        tw(sliderFill, 0.1, {Size = UDim2.new(rel, 0, 1, 0)})
-        tw(sliderThumb, 0.1, {Position = UDim2.new(rel, 0, 0.5, 0)})
-    end
-    sliderBg.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            setSpeed(input.Position.X)
-            tw(sliderThumb, 0.1, {Size = UDim2.fromOffset(20, 20)}, Enum.EasingStyle.Back)
-            local c1, c2
-            c1 = UIS.InputChanged:Connect(function(i)
-                if i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch then setSpeed(i.Position.X) end
-            end)
-            c2 = UIS.InputEnded:Connect(function(i)
-                if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then 
-                    if c1 then c1:Disconnect() end
-                    if c2 then c2:Disconnect() end
-                    tw(sliderThumb, 0.15, {Size = UDim2.fromOffset(16, 16)})
-                end
-            end)
-        end
-    end)
-
-    local recBtn, recLbl = mkBtn(rp, "⏺  START RECORDING", Color3.fromRGB(180, 45, 45), function()
-        if Macro.Recording then Macro:StopRecording() else Macro:StartRecording() end
-    end)
-    recBtn.Size = UDim2.new(1, 0, 0, 48)
-    recLbl.TextSize = 15
-    gradient(recBtn, Color3.fromRGB(200, 55, 55), Color3.fromRGB(140, 30, 30), 0)
-    stroke(recBtn, Color3.fromRGB(240, 100, 100), 1.5)
-
-    local playBtn, playLbl = mkBtn(rp, "▶  START PLAYBACK", Color3.fromRGB(40, 165, 85), function()
-        if Macro.Playing then Macro.Playing = false else Macro:Play(speedValue) end
-    end)
-    playBtn.Size = UDim2.new(1, 0, 0, 48)
-    playLbl.TextSize = 15
-    gradient(playBtn, Color3.fromRGB(55, 195, 110), Color3.fromRGB(30, 120, 60), 0)
-    stroke(playBtn, Color3.fromRGB(120, 240, 160), 1.5)
-
-    local saveBtn, saveLbl = mkBtn(rp, "💾  Save as Named Macro", Theme.Card2, function()
-        local tb = Instance.new("TextBox")
-        tb.Size, tb.Position = UDim2.fromOffset(260, 48), UDim2.new(0.5, -130, 0.5, -24)
-        tb.BackgroundColor3, tb.TextColor3 = Theme.Card, Theme.Text
-        tb.BorderSizePixel = 0
-        tb.PlaceholderText = "ชื่อ macro..."
-        tb.Text, tb.Font, tb.TextSize = "Macro_"..os.date("%H%M%S"), Enum.Font.GothamBold, 14
-        tb.ClearTextOnFocus = false
-        tb.ZIndex, tb.Parent = 20, gui
-        corner(tb, 12)
-        stroke(tb, Theme.Accent, 2)
-        tb:CaptureFocus()
-        tb.FocusLost:Connect(function(enter)
-            if enter and tb.Text ~= "" then Macro:SaveNamed(tb.Text) end
-            tb:Destroy()
-        end)
-    end)
-    saveLbl.TextSize = 13
-
-    -- ========== MACROS PAGE ==========
-    local mp = pages["Macros"]
-
-    local function refreshMacros()
-        for _, ch in ipairs(mp:GetChildren()) do
-            if ch:IsA("Frame") or ch:IsA("TextLabel") then ch:Destroy() end
-        end
-        local sorted = {}
-        for name, m in pairs(Macro.Macros) do table.insert(sorted, {name=name, m=m}) end
-        table.sort(sorted, function(a,b) return (a.m.date or "") > (b.m.date or "") end)
-        if #sorted == 0 then
-            local empty = Instance.new("Frame")
-            empty.Size, empty.BackgroundTransparency = UDim2.new(1,0,0,180), 1
-            empty.Parent = mp
-            local el = mkLabel(empty, "📂", {TextSize=48, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextMuted})
-            el.Size, el.Position = UDim2.new(1,0,0,60), UDim2.fromOffset(0, 20)
-            local el2 = mkLabel(empty, "ยังไม่มี macro", {TextSize=14, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextDim})
-            el2.Size, el2.Position = UDim2.new(1,0,0,20), UDim2.fromOffset(0, 90)
-            local el3 = mkLabel(empty, "Record แล้ว Save เพื่อเริ่มต้น", {TextSize=11, TextXAlignment=Enum.TextXAlignment.Center, TextColor3=Theme.TextMuted})
-            el3.Size, el3.Position = UDim2.new(1,0,0,20), UDim2.fromOffset(0, 114)
-            return
-        end
-        for _, e in ipairs(sorted) do
-            local row = mkCard(mp, 108)
-            local nm = mkLabel(row, e.name, {TextSize=14, TextColor3=Theme.Text, Font=Enum.Font.GothamBold})
-            nm.Position, nm.Size = UDim2.fromOffset(14, 10), UDim2.new(1, -28, 0, 20)
-            local dt = mkLabel(row, "🕐 "..(e.m.date or "?"), {TextSize=10, TextColor3=Theme.TextMuted})
-            dt.Position, dt.Size = UDim2.fromOffset(14, 32), UDim2.new(1, -28, 0, 16)
-            if e.m.counts then
-                local pr = Instance.new("Frame")
-                pr.Size, pr.Position = UDim2.new(1, -28, 0, 20), UDim2.fromOffset(14, 54)
-                pr.BackgroundTransparency = 1
-                pr.Parent = row
-                local pl = Instance.new("UIListLayout")
-                pl.FillDirection, pl.Padding = Enum.FillDirection.Horizontal, UDim.new(0, 4)
-                pl.Parent = pr
-                for _, t in ipairs({"Place","Upgrade","Sell","Ability"}) do
-                    if (e.m.counts[t] or 0) > 0 then
-                        local pill = Instance.new("Frame")
-                        pill.Size, pill.BackgroundColor3 = UDim2.fromOffset(60, 20), TYPE_COLOR[t]
-                        pill.BackgroundTransparency = 0.8
-                        pill.BorderSizePixel, pill.Parent = 0, pr
-                        corner(pill, 4)
-                        local lb = Instance.new("TextLabel")
-                        lb.Size, lb.BackgroundTransparency = UDim2.fromScale(1,1), 1
-                        lb.Text = t:sub(1,1).." "..e.m.counts[t]
-                        lb.TextColor3, lb.Font, lb.TextSize = TYPE_COLOR[t], Enum.Font.GothamBold, 10
-                        lb.Parent = pill
-                    end
-                end
-            end
-            local loadB, loadL = mkBtn(row, "▶ Load", Color3.fromRGB(50, 140, 80))
-            loadB.Size, loadB.Position, loadL.TextSize = UDim2.fromOffset(100, 28), UDim2.fromOffset(14, 76), 11
-            loadB.MouseButton1Click:Connect(function() Macro:LoadNamed(e.name); refreshMacros() end)
-            local delB, delL = mkBtn(row, "🗑 Delete", Color3.fromRGB(180, 60, 60))
-            delB.Size, delB.Position, delL.TextSize = UDim2.fromOffset(100, 28), UDim2.fromOffset(122, 76), 11
-            delB.MouseButton1Click:Connect(function() Macro:DeleteNamed(e.name); refreshMacros() end)
-        end
-    end
-    refreshMacros()
-    tabs["Macros"].btn.MouseButton1Click:Connect(function() task.wait(0.05); refreshMacros() end)
-
-    -- ========== DEBUG PAGE ==========
-    local dp = pages["Debug"]
-
-    local remoteTitle = mkLabel(dp, "REMOTES", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    remoteTitle.Size = UDim2.new(1, 0, 0, 16)
-    
-    local remoteListBox = Instance.new("Frame")
-    remoteListBox.Size, remoteListBox.BackgroundColor3 = UDim2.new(1, 0, 0, 220), Theme.Card
-    remoteListBox.BorderSizePixel = 0
-    remoteListBox.Parent = dp
-    corner(remoteListBox, 10)
-    stroke(remoteListBox, Theme.Border, 1)
-    
-    local rscroll = Instance.new("ScrollingFrame")
-    rscroll.Size, rscroll.BackgroundTransparency, rscroll.BorderSizePixel = UDim2.fromScale(1,1), 1, 0
-    rscroll.ScrollBarThickness, rscroll.CanvasSize = 4, UDim2.new()
-    rscroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    rscroll.Parent = remoteListBox
-    local rlLayout = Instance.new("UIListLayout")
-    rlLayout.Padding, rlLayout.Parent = UDim.new(0, 4), rscroll
-    local rpad = Instance.new("UIPadding")
-    rpad.PaddingLeft, rpad.PaddingRight, rpad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
-    rpad.Parent = rscroll
-
-    local function refreshRemotes()
-        for _, ch in ipairs(rscroll:GetChildren()) do
-            if ch:IsA("TextButton") then ch:Destroy() end
-        end
-        local remotes = getAllRemotes()
-        table.sort(remotes, function(a,b)
-            local _, sa = classifyRemote(a)
-            local _, sb = classifyRemote(b)
-            return (sa or 0) > (sb or 0)
-        end)
-        for _, r in ipairs(remotes) do
-            local t, sc = classifyRemote(r)
-            if not t then continue end
-            local isHooked = Registry[r] ~= nil
-            local txt = string.format("%s  %s", isHooked and "●" or "○", r.Name)
-            local b, bl = mkBtn(rscroll, txt, 
-                isHooked and TYPE_COLOR[t] or Theme.Card2, function()
-                    if Registry[r] then 
-                        Registry[r] = nil
-                        Log:add("🔓 unhook: "..r.Name, "info")
-                    else 
-                        Registry[r] = {type=t, score=sc}
-                        Log:add("🔗 hook: ["..t.."] "..r.Name, "info") 
-                    end
-                    b.BackgroundColor3 = Registry[r] and TYPE_COLOR[t] or Theme.Card2
-                    bl.Text = string.format("%s  %s", Registry[r] and "●" or "○", r.Name)
-                end)
-            b.Size, bl.TextSize, bl.TextXAlignment = UDim2.new(1, 0, 0, 26), 10, Enum.TextXAlignment.Left
-        end
-    end
-
-    local refreshB, refreshL = mkBtn(dp, "🔄 Refresh Remotes", Theme.Card2, refreshRemotes)
-    refreshB.Size, refreshL.TextSize = UDim2.new(1, 0, 0, 30), 11
-    refreshB.LayoutOrder = 1
-    remoteListBox.LayoutOrder = 2
-
-    local logTitle = mkLabel(dp, "CONSOLE", {TextSize=10, TextColor3=Theme.TextMuted, Font=Enum.Font.GothamBold})
-    logTitle.Size = UDim2.new(1, 0, 0, 16)
-    logTitle.LayoutOrder = 3
-    
-    local logBox = Instance.new("Frame")
-    logBox.Size, logBox.BackgroundColor3 = UDim2.new(1, 0, 0, 200), Theme.Bg2
-    logBox.BorderSizePixel = 0
-    logBox.Parent = dp
-    logBox.LayoutOrder = 4
-    corner(logBox, 10)
-    stroke(logBox, Theme.Border, 1)
-    
-    local logScroll = Instance.new("ScrollingFrame")
-    logScroll.Size, logScroll.BackgroundTransparency, logScroll.BorderSizePixel = UDim2.fromScale(1,1), 1, 0
-    logScroll.ScrollBarThickness, logScroll.CanvasSize = 4, UDim2.new()
-    logScroll.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    logScroll.Parent = logBox
-    local logLayout = Instance.new("UIListLayout")
-    logLayout.Padding, logLayout.Parent = UDim.new(0, 2), logScroll
-    local lpad = Instance.new("UIPadding")
-    lpad.PaddingLeft, lpad.PaddingRight, lpad.PaddingTop = UDim.new(0, 8), UDim.new(0, 8), UDim.new(0, 8)
-    lpad.Parent = logScroll
-
-    local logLevelColors = {
-        info="TextDim", success="Success", warning="Warning", danger="Danger",
-        place="Place", upgrade="Upgrade", sell="Sell", ability="Ability",
-    }
-
-    local lastVer = -1
-    local function refreshLog()
-        if Log.Version == lastVer then return end
-        lastVer = Log.Version
-        for _, ch in ipairs(logScroll:GetChildren()) do
-            if ch:IsA("TextLabel") then ch:Destroy() end
-        end
-        for _, entry in ipairs(Log.Lines) do
-            local tl = Instance.new("TextLabel")
-            tl.Size, tl.AutomaticSize = UDim2.new(1, -4, 0, 0), Enum.AutomaticSize.Y
-            tl.BackgroundTransparency, tl.Text = 1, entry.text
-            local colorKey = logLevelColors[entry.level]
-            tl.TextColor3 = colorKey and Theme[colorKey] or Theme.TextDim
-            tl.Font, tl.TextSize = Enum.Font.Code, 10
-            tl.TextXAlignment, tl.TextWrapped = Enum.TextXAlignment.Left, true
-            tl.Parent = logScroll
-        end
-    end
-    
-    task.defer(refreshRemotes)
-
-    -- ========== LIVE UPDATE LOOP ==========
-    local prevRecording = false
-    local prevPlaying = false
-    local prevCount = -1
-
-    task.spawn(function()
-        while gui.Parent do
-            if prevRecording ~= Macro.Recording then
-                prevRecording = Macro.Recording
-                if Macro.Recording then
-                    recLbl.Text = "⏹  STOP RECORDING"
-                    gradient(recBtn, Color3.fromRGB(240, 75, 75), Color3.fromRGB(160, 30, 30), 0)
-                else
-                    recLbl.Text = "⏺  START RECORDING"
-                    gradient(recBtn, Color3.fromRGB(200, 55, 55), Color3.fromRGB(140, 30, 30), 0)
-                end
-            end
-            
-            if prevPlaying ~= Macro.Playing then
-                prevPlaying = Macro.Playing
-                if Macro.Playing then
-                    playLbl.Text = "⏸  STOP PLAYBACK"
-                    gradient(playBtn, Color3.fromRGB(230, 155, 70), Color3.fromRGB(180, 100, 20), 0)
-                else
-                    playLbl.Text = "▶  START PLAYBACK"
-                    gradient(playBtn, Color3.fromRGB(55, 195, 110), Color3.fromRGB(30, 120, 60), 0)
-                    progressFill.Size = UDim2.new(0, 0, 1, 0)
-                end
-            end
-
-            -- Update Minimized Bar
-            if minBar.Visible then
-                if Macro.Recording then
-                    minText.Text = string.format("🔴 RECORDING (%d)", #Macro.Actions)
-                    minText.TextColor3 = Theme.Danger
-                    minBarStroke.Color = Theme.Danger
-                    stopMinBtn.Visible = true
-                elseif Macro.Playing then
-                    minText.Text = string.format("🟢 PLAYING (%d/%d)", Macro.PlayProgress, Macro.PlayTotal)
-                    minText.TextColor3 = Theme.Success
-                    minBarStroke.Color = Theme.Success
-                    stopMinBtn.Visible = true
-                else
-                    minText.Text = "IDLE"
-                    minText.TextColor3 = Theme.Text
-                    minBarStroke.Color = Theme.Border
-                    stopMinBtn.Visible = false
-                end
-            end
-
-            -- Floating Button State
-            if UI.btn then
-                if Macro.Recording then
-                    UI.btn.Text = "⏺"
-                    UI.btn.BackgroundColor3 = Theme.Danger
-                elseif Macro.Playing then
-                    UI.btn.Text = "▶"
-                    UI.btn.BackgroundColor3 = Theme.Success
-                else
-                    UI.btn.Text = "🎯"
-                    UI.btn.BackgroundColor3 = Theme.AccentDark
-                end
-            end
-
-            if prevCount ~= #Macro.Actions or Macro.Recording then
-                prevCount = #Macro.Actions
-                local c = Macro:CountByType()
-                for t, lbl in pairs(statPills) do
-                    lbl.Text = t:sub(1,1).." "..(c[t] or 0)
-                end
-            end
-
-            if currentTab == "Debug" then refreshLog() end
-            task.wait(0.1)
-        end
-    end)
-
-    -- pulse animation
-    task.spawn(function()
-        while gui.Parent do
-            if Macro.Recording or Macro.Playing then
-                tw(statusDot, 0.5, {BackgroundTransparency = 0.6}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-                task.wait(0.5)
-                tw(statusDot, 0.5, {BackgroundTransparency = 0}, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
-                task.wait(0.5)
-            else
-                statusDot.BackgroundTransparency = 0
-                task.wait(0.3)
-            end
-        end
-    end)
-
-    setTab("Record")
-    task.defer(function()
-        if tabs["Record"] then
-            local target = tabs["Record"].btn
-            underline.Position = UDim2.new(0, target.AbsolutePosition.X - tabBar.AbsolutePosition.X, 0, 42)
-            underline.Size = UDim2.new(0, target.AbsoluteSize.X, 0, 3)
-        end
-    end)
-    return gui
+local function makeDraggable(handle, target, onTap)
+	local dragging, moved, startIn, startPos = false, false, nil, nil
+	track(handle.InputBegan:Connect(function(input)
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseButton1 then
+			dragging, moved, startIn, startPos = true, false, input.Position, target.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+					if not moved and onTap then onTap() end
+				end
+			end)
+		end
+	end))
+	track(UIS.InputChanged:Connect(function(input)
+		if not dragging then return end
+		local t = input.UserInputType
+		if t == Enum.UserInputType.Touch or t == Enum.UserInputType.MouseMovement then
+			local d = input.Position - startIn
+			if d.Magnitude > 8 then moved = true end
+			if moved then
+				target.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+					startPos.Y.Scale, startPos.Y.Offset + d.Y)
+			end
+		end
+	end))
 end
 
--- ============================================================
--- 🎯 Toggle button (floating)
--- ============================================================
-local function createToggleButton()
-    if UI.btn and UI.btn.Parent then return end
-    local parent = (gethui and gethui()) or LocalPlayer:WaitForChild("PlayerGui")
-    local gui = LocalPlayer.PlayerGui:FindFirstChild("TowerMacroRoot")
-    if not gui then
-        gui = Instance.new("ScreenGui")
-        gui.Name, gui.ResetOnSpawn = "TowerMacroRoot", false
-        gui.IgnoreGuiInset, gui.DisplayOrder = true, 9999
-        gui.Parent = parent
-    end
-    local btn = Instance.new("TextButton")
-    btn.Name, btn.Size = "ToggleBtn", UDim2.fromOffset(60, 60)
-    btn.Position = UDim2.new(0, 20, 0.5, -30)
-    btn.BackgroundColor3 = Theme.AccentDark
-    btn.Text, btn.TextScaled = "🎯", true
-    btn.Font, btn.TextColor3 = Enum.Font.GothamBold, Theme.Text
-    btn.AutoButtonColor, btn.Active, btn.ZIndex = false, true, 1000
-    btn.Parent = gui
-    corner(btn, 30)
-    local s = stroke(btn, Theme.AccentLit, 2.5)
-    gradient(btn, Color3.fromRGB(160, 110, 255), Color3.fromRGB(90, 60, 180), 45)
+local Unload
 
-    if has_fs and isfile(CONFIG.BtnPosFile) then
-        local ok, d = pcall(HttpService.JSONDecode, HttpService, readfile(CONFIG.BtnPosFile))
-        if ok and d and d.X and d.Y then btn.Position = UDim2.new(d.XS or 0, d.X, d.YS or 0, d.Y) end
-    end
+local function buildUI()
+	local parent
+	pcall(function() parent = (gethui and gethui()) or CoreGui end)
+	parent = parent or LP:WaitForChild("PlayerGui")
+	gui = mk("ScreenGui", { Name = "ClayBoostUI", ResetOnSpawn = false, IgnoreGuiInset = true,
+		DisplayOrder = 999, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parent)
 
-    local dragging, dragStart, startPos, moved
-    btn.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
-            dragging, dragStart, startPos, moved = true, input.Position, btn.Position, false
-            tw(btn, 0.15, {Size = UDim2.fromOffset(66, 66)}, Enum.EasingStyle.Back)
-            input.Changed:Connect(function()
-                if input.UserInputState == Enum.UserInputState.End then
-                    dragging = false
-                    tw(btn, 0.15, {Size = UDim2.fromOffset(60, 60)})
-                    if not moved and has_fs then
-                        local p = btn.Position
-                        pcall(writefile, CONFIG.BtnPosFile, HttpService:JSONEncode({
-                            XS=p.X.Scale, X=p.X.Offset, YS=p.Y.Scale, Y=p.Y.Offset }))
-                    end
-                end
-            end)
-        end
-    end)
-    btn.InputChanged:Connect(function(input)
-        if not dragging then return end
-        if input.UserInputType == Enum.UserInputType.MouseMovement or input.UserInputType == Enum.UserInputType.Touch then
-            local d = input.Position - dragStart
-            if math.abs(d.X) > 4 or math.abs(d.Y) > 4 then moved = true end
-            btn.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
+	-- loading bar (top center, only while loading)
+	bar = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8),
+		Size = UDim2.new(0, 230, 0, 22), BackgroundColor3 = BG, BackgroundTransparency = 0.15,
+		BorderSizePixel = 0, Visible = false }, gui)
+	corner(bar, 5)
+	barFill = mk("Frame", { Size = UDim2.new(0, 0, 1, 0), BackgroundColor3 = ONC, BorderSizePixel = 0 }, bar)
+	corner(barFill, 5)
+	barText = mk("TextLabel", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
+		TextColor3 = WHITE, TextSize = 14, Text = "" }, bar)
 
-    btn.MouseButton1Click:Connect(function()
-        if UI.gui and UI.gui.Parent then
-            if UI.ToggleVisible then
-                UI.ToggleVisible()
-            else
-                UI.gui:Destroy(); UI.gui = nil
-            end
-        else
-            createUI()
-        end
-    end)
-    UI.btn = btn
+	-- open button
+	local btn = mk("TextButton", { Name = "Open", AnchorPoint = Vector2.new(1, 0),
+		Position = UDim2.new(1, -10, 0.3, 0), Size = UDim2.new(0, 46, 0, 46), BackgroundColor3 = BG,
+		TextColor3 = WHITE, TextSize = 16, Text = "FPS", AutoButtonColor = false }, gui)
+	corner(btn, 10)
+
+	-- scrollable panel (many options now)
+	panel = mk("ScrollingFrame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -64, 0.3, 0),
+		Size = UDim2.new(0, 250, 0, 300), BackgroundColor3 = BG, BackgroundTransparency = 0.05,
+		BorderSizePixel = 0, Visible = false, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
+		AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollingDirection = Enum.ScrollingDirection.Y }, gui)
+	corner(panel, 8)
+	mk("UIPadding", { PaddingTop = UDim.new(0, 8), PaddingBottom = UDim.new(0, 8),
+		PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 10) }, panel)
+	mk("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
+
+	local title = mk("Frame", { Size = UDim2.new(1, 0, 0, 20), BackgroundTransparency = 1, LayoutOrder = 1 }, panel)
+	mk("TextLabel", { Size = UDim2.new(0.6, 0, 1, 0), BackgroundTransparency = 1, Text = "CLAY BOOST",
+		TextColor3 = Color3.fromRGB(255, 200, 90), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left }, title)
+	fpsLabel = mk("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
+		Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = "-- FPS",
+		TextColor3 = WHITE, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Right }, title)
+
+	status = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, LayoutOrder = 2,
+		Text = "Idle", TextColor3 = Color3.fromRGB(180, 180, 190), TextSize = 13,
+		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, panel)
+
+	local rows = math.ceil((#ORDER + 1) / 2)
+	local grid = mk("Frame", { Size = UDim2.new(1, 0, 0, rows * 32 + (rows - 1) * 5),
+		BackgroundTransparency = 1, LayoutOrder = 3 }, panel)
+	mk("UIGridLayout", { CellSize = UDim2.new(0.5, -3, 0, 32), CellPadding = UDim2.new(0, 6, 0, 5),
+		SortOrder = Enum.SortOrder.LayoutOrder }, grid)
+
+	local function toggle(key, order, onChange)
+		local b = mk("TextButton", { LayoutOrder = order, BackgroundColor3 = OFFC, TextColor3 = WHITE,
+			TextSize = 12, Text = key, AutoButtonColor = true }, grid)
+		corner(b, 6)
+		toggles[key] = b
+		track(b.Activated:Connect(function()
+			ON[key] = not ON[key]
+			refreshToggles()
+			onChange(ON[key])
+		end))
+	end
+
+	toggle("Clay", 1, function(on)
+		if on then clayEnv(true) startLoad() else clayEnv(false) restoreCat("clay") end
+	end)
+	toggle("Boost", 2, function(on)
+		if on then boostEnv(true) startLoad() else boostEnv(false) restoreCat("boost") end
+	end)
+	toggle("Font", 3, function(on)
+		if on then loadFont() startLoad() else restoreCat("font") end
+	end)
+	toggle("Stretch", 4, function(on) stretch(on) end)
+	toggle("NoShadow", 5, function(on)
+		lightEnv()
+		if on then kindJob("No shadow", { part = true, light = true }) else restoreCat("shadow") end
+	end)
+	toggle("Dim", 6, function(on)
+		dimApply(on)
+		if on then kindJob("Dim", { light = true }) else restoreCat("dim") end
+	end)
+	toggle("NoFog", 7, function() lightEnv() end)
+	toggle("Sky", 8, function() lightEnv() end)
+
+	-- VFX cycle button: clay -> hide -> off
+	vfxBtn = mk("TextButton", { LayoutOrder = #ORDER + 1, BackgroundColor3 = OFFC, TextColor3 = WHITE,
+		TextSize = 12, Text = "VFX", AutoButtonColor = true }, grid)
+	corner(vfxBtn, 6)
+	track(vfxBtn.Activated:Connect(function()
+		MODE.VFX = (MODE.VFX == "clay" and "hide") or (MODE.VFX == "hide" and "off") or "clay"
+		refreshToggles()
+		restoreCat("fx")
+		if MODE.VFX ~= "off" then kindJob("VFX", { fx = true }) end
+	end))
+
+	-- generic  [-]  label  [+]  row
+	local function stepper(order, fmt, key, lo, hi, delta, onChange)
+		local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = order }, panel)
+		local lbl = mk("TextLabel", { Position = UDim2.new(0.25, 0, 0, 0), Size = UDim2.new(0.5, 0, 1, 0),
+			BackgroundTransparency = 1, TextColor3 = WHITE, TextSize = 13, Text = fmt:format(CFG[key]) }, row)
+		local function sb(txt, xs, d)
+			local b = mk("TextButton", { Position = UDim2.new(xs, 0, 0, 0), Size = UDim2.new(0.22, 0, 1, 0),
+				BackgroundColor3 = OFFC, TextColor3 = WHITE, TextSize = 16, Text = txt }, row)
+			corner(b, 6)
+			track(b.Activated:Connect(function()
+				CFG[key] = math.clamp(math.floor((CFG[key] + d) * 100 + 0.5) / 100, lo, hi)
+				lbl.Text = fmt:format(CFG[key])
+				onChange(CFG[key])
+			end))
+		end
+		sb("-", 0, -delta)
+		sb("+", 0.78, delta)
+	end
+	stepper(4, "Stretch %.2f", "StretchValue", 0.35, 1, 0.05, function() end)
+	stepper(5, "Font size x%.1f", "FontScale", 0.6, 2, 0.1, function() applyFontSize() end)
+	stepper(6, "Dim %.2f", "DimLevel", 0.2, 1, 0.05, function()
+		if ON.Dim then dimApply(true) applyDimObjects() end
+	end)
+
+	local row2 = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = 7 }, panel)
+	local function act(txt, xs, fn, col)
+		local b = mk("TextButton", { Position = UDim2.new(xs, 0, 0, 0), Size = UDim2.new(0.48, 0, 1, 0),
+			BackgroundColor3 = col, TextColor3 = WHITE, TextSize = 13, Text = txt }, row2)
+		corner(b, 6)
+		track(b.Activated:Connect(fn))
+	end
+	act("Rescan", 0, function() startLoad() end, OFFC)
+	act("Unload", 0.52, function() Unload() end, Color3.fromRGB(170, 70, 70))
+
+	local function placePanel()
+		local vp = gui.AbsoluteSize
+		local h = math.min(340, vp.Y - 16)
+		panel.Size = UDim2.new(0, 250, 0, h)
+		local bp, bs = btn.AbsolutePosition, btn.AbsoluteSize
+		local y = math.clamp(bp.Y, 8, math.max(8, vp.Y - h - 8))
+		if bp.X >= 262 then
+			panel.AnchorPoint = Vector2.new(1, 0)
+			panel.Position = UDim2.new(0, bp.X - 8, 0, y)
+		else
+			panel.AnchorPoint = Vector2.new(0, 0)
+			panel.Position = UDim2.new(0, bp.X + bs.X + 8, 0, y)
+		end
+	end
+	makeDraggable(btn, btn, function()
+		panel.Visible = not panel.Visible
+		if panel.Visible then placePanel() end
+	end)
+	refreshToggles()
 end
 
--- ============================================================
--- 🚀 Init
--- ============================================================
-Log:add("🚀 Tower Macro v4.3 starting", "success")
-Macro:LoadAll()
-hookAll(true)
-createToggleButton()
-Log:add("✅ Ready — กด 🎯 หรือ F6", "success")
+---------------------------------------------------------------- MAIN LOOP
+local fpsAcc, fpsN, rescanT, enfT, lastTxt = 0, 0, 0, 0, ""
+local unloading = false
 
-UIS.InputBegan:Connect(function(i, gp)
-    if gp then return end
-    if i.KeyCode == Enum.KeyCode.F6 then
-        if UI.gui and UI.gui.Parent then
-            if UI.ToggleVisible then UI.ToggleVisible() end
-        else
-            createUI()
-        end
-    end
-end)
+local function updateUI(dt)
+	fpsAcc += dt fpsN += 1
+	if fpsAcc >= 0.5 then
+		if fpsLabel then fpsLabel.Text = ("%d FPS"):format(math.floor(fpsN / fpsAcc + 0.5)) end
+		fpsAcc, fpsN = 0, 0
+	end
+	local j = jobs[1]
+	local text, frac
+	if j and j.stage then
+		frac = ((j.stage - 1) + (j.i - 1) / math.max(j.n, 1)) / STAGES
+		text = ("%s  %d%%"):format(j.label, math.floor(frac * 100))
+	elseif j then
+		text = j.label .. "..."
+	elseif loaded then
+		text = "Ready (watching)"
+	else
+		text = "Idle"
+	end
+	if text ~= lastTxt then
+		lastTxt = text
+		if status then status.Text = text end
+		if barText then barText.Text = text end
+		if bar then bar.Visible = (frac ~= nil) end
+		if barFill and frac then barFill.Size = UDim2.new(frac, 0, 1, 0) end
+	elseif barFill and frac then
+		barFill.Size = UDim2.new(frac, 0, 1, 0)
+	end
+end
+
+function Unload(silent)
+	if unloading then return end
+	unloading = true
+	ON.Clay, ON.Boost, ON.Font, ON.NoShadow, ON.Dim, ON.NoFog, ON.Sky = false, false, false, false, false, false, false
+	MODE.VFX = "off"
+	CFG.FontScale = 1
+	jobs = {}
+	stretch(false)
+	boostEnv(false)
+	clayEnv(false)
+	dimApply(false)
+	lightEnv()
+	restoreCat("clay") restoreCat("boost") restoreCat("font") restoreCat("fsize")
+	restoreCat("shadow") restoreCat("dim") restoreCat("fx")
+	if gui then gui:Destroy() gui = nil end
+	local function finish()
+		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+		conns = {}
+		G.ClayBoost = nil
+	end
+	if silent then
+		-- re-execution: restore quickly, then hand over
+		local t = os.clock()
+		while jobs[1] and os.clock() - t < 3 do step(1) end
+		finish()
+	else
+		local c
+		c = RunService.Heartbeat:Connect(function()
+			if not jobs[1] then c:Disconnect() finish() end
+		end)
+	end
+end
+
+---------------------------------------------------------------- START
+loadFont()
+buildUI()
+if ON.Boost then boostEnv(true) end
+if ON.Clay then clayEnv(true) end
+if ON.Stretch then stretch(true) end
+lightEnv()
+if ON.Dim then dimApply(true) end
+
+track(workspace.DescendantAdded:Connect(onAdded))
+local pg = LP:FindFirstChildOfClass("PlayerGui")
+if pg then track(pg.DescendantAdded:Connect(onAdded)) end
+if CoreGui then pcall(function() track(CoreGui.DescendantAdded:Connect(onAdded)) end) end
+
+track(Lighting.DescendantAdded:Connect(function(d)
+	if d.Name == OWN_SKY or d.Name == OWN_ATMO then return end
+	if ON.Boost and d:IsA("PostEffect") then pcall(function() d.Enabled = false end) end
+	if d:IsA("Atmosphere") or d:IsA("Sky") then scheduleLight() end
+end))
+
+track(RunService.Heartbeat:Connect(function(dt)
+	local j = jobs[1]
+	local heavy = j and j.label ~= "Rescan" and not tostring(j.label):find("^Verify")
+	local budget = heavy and CFG.LoadBudget or CFG.WatchBudget
+	if dt > 0.05 then budget *= 0.25 elseif dt > 0.025 then budget *= 0.5 end -- phone struggling: be gentler
+	step(budget)
+	updateUI(dt)
+	enfT += dt
+	if enfT >= 0.5 then enfT = 0 enforce() end
+	rescanT += dt
+	if rescanT >= CFG.RescanEvery and not jobs[1] and not unloading and dt < 0.03 then
+		rescanT = 0
+		if ON.Clay or ON.Boost or ON.Font or ON.NoShadow then
+			addJob("Rescan", nil, workspace:GetDescendants(), procAll)
+		end
+	end
+end))
+
+startLoad()
+G.ClayBoost = { Unload = Unload, Config = CFG, State = ON, Mode = MODE, Rescan = startLoad }
