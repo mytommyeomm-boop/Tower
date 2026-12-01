@@ -1,41 +1,53 @@
---[[
-  CLAY BOOST v2  -  Roblox mobile (Delta)
-  1) FPS boost   : low quality, no particles flood, cheap meshes, light-weight loader
-  2) Clay mode   : map / terrain / water / sky / clouds / players / NPC / models / VFX -> plasticine
-  3) Minecraft font (mc_font_v2) + adjustable font size
-  4) Stretched screen (adjustable)
-  5) No Shadow / Dim Light / No Fog toggles
-  Tap the "FPS" button to open the panel (scrollable). Drag the button to move it.
-]]
-
 local G = (getgenv and getgenv()) or _G
 if G.ClayBoost and G.ClayBoost.Unload then pcall(G.ClayBoost.Unload, true) end
+G.ClayBoost = nil
+if G.ClayBoostConns then
+	for _, c in ipairs(G.ClayBoostConns) do pcall(function() c:Disconnect() end) end
+	G.ClayBoostConns = nil
+end
+do
+	local RS = game:GetService("RunService")
+	for _, n in ipairs({ "ClayBoostStretch", "ClayBoostDim" }) do
+		pcall(function() RS:UnbindFromRenderStep(n) end)
+	end
+	local L = game:GetService("Lighting")
+	for _, n in ipairs({ "ClayBoostSky", "ClayBoostAtmo" }) do
+		local o = L:FindFirstChild(n)
+		if o then pcall(function() o:Destroy() end) end
+	end
+	local roots = {}
+	pcall(function() roots[#roots + 1] = gethui() end)
+	pcall(function() roots[#roots + 1] = game:GetService("CoreGui") end)
+	pcall(function() roots[#roots + 1] = game:GetService("Players").LocalPlayer:FindFirstChildOfClass("PlayerGui") end)
+	for _, r in ipairs(roots) do
+		for _, c in ipairs(r:GetChildren()) do
+			if c.Name == "ClayBoostUI" then pcall(function() c:Destroy() end) end
+		end
+	end
+end
 
----------------------------------------------------------------- CONFIG
 local CFG = {
-	StretchValue   = 0.65,   -- 1 = normal, lower = more stretched (0.35 - 1)
-	FontScale      = 1.0,    -- text size multiplier (0.6 - 2.0), 1 = untouched
-	ScaleCoreGui   = true,   -- also scale Roblox's own UI text (chat, menu)
-	DimLevel       = 0.6,    -- Dim Light strength: 1 = normal, lower = darker (0.2 - 1)
-	LoadBudget     = 0.004,  -- seconds per frame spent while loading (was 0.008 -> lag)
-	WatchBudget    = 0.0015, -- seconds per frame for new objects / verify / rescan
-	RescanEvery    = 120,    -- seconds between safety re-scans (was 20 -> lag spikes)
-	FPSCap         = 0,      -- 0 = leave alone, e.g. 60
-	StripTextures  = true,   -- remove mesh textures / decals / SurfaceAppearance
-	StripClothing  = true,   -- remove Shirt/Pants/ShirtGraphic (clay body)
-	KeepFaces      = true,   -- keep the "face" decal on heads
-	Saturation     = 1.12,   -- plasticine color boost
-	SkyColor       = Color3.fromRGB(150, 205, 255), -- clay sky color
-	SkyDensity     = 0.3,    -- atmosphere density that paints the clay sky (0 = black sky)
-	VFXRateCap     = 12,     -- Boost: max particles/second per emitter
+	StretchValue   = 0.65,
+	FontScale      = 1.0,
+	ScaleCoreGui   = true,
+	DimLevel       = 0.6,
+	LoadBudget     = 0.004,
+	WatchBudget    = 0.0015,
+	RescanEvery    = 300,
+	StripTextures  = true,
+	StripClothing  = true,
+	KeepFaces      = true,
+	Saturation     = 1.12,
+	SkyColor       = Color3.fromRGB(150, 205, 255),
+	SkyDensity     = 0.3,
+	VFXRateCap     = 8,
 }
 local ON = {
 	Clay = true, Boost = true, Font = true, Stretch = true,
-	NoShadow = true, Dim = false, NoFog = true, Sky = true,
+	NoShadow = true, Dim = false, NoFog = true, Sky = false,
 }
-local MODE = { VFX = "clay" } -- "clay" = flat clay effects | "hide" = remove effects | "off" = untouched
+local MODE = { VFX = "clay", FPS = 6 }
 
----------------------------------------------------------------- SERVICES
 local Players         = game:GetService("Players")
 local RunService      = game:GetService("RunService")
 local Lighting        = game:GetService("Lighting")
@@ -48,6 +60,7 @@ local LP              = Players.LocalPlayer
 
 local SMOOTH = Enum.Material.SmoothPlastic
 local conns = {}
+G.ClayBoostConns = conns
 local function track(c) conns[#conns + 1] = c return c end
 local function weak() return setmetatable({}, { __mode = "k" }) end
 local function debounce(fn, delay)
@@ -61,10 +74,8 @@ local function debounce(fn, delay)
 	end
 end
 
--- UI handles (declared early: procAll must skip our own panel)
 local gui, bar, barFill, barText, status, fpsLabel, panel
 
----------------------------------------------------------------- FONT (Minecraft)
 local FONT_B64 = [==[
 AAEAAAAKAIAAAwAgT1MvMnJGho4AAAEoAAAAYGNtYXCHlCiaAAAEsAAAAIxnbHlm23U4CQAABtQAACdCaGVhZC3falIAAACs
 AAAANmhoZWEQAgfLAAAA5AAAACRobXR4H+IEAAAAAYgAAAMobG9jYfEW5v8AAAU8AAABlm1heHAA1QApAAABCAAAACBuYW1l
@@ -274,10 +285,9 @@ local function loadFont()
 		}))
 		FONT = Font.new(getcustomasset(json))
 	end)
-	FONTMODE = (ok and FONT) and "face" or "enum" -- enum = pixel fallback (Arcade)
+	FONTMODE = (ok and FONT) and "face" or "enum"
 end
 
----------------------------------------------------------------- ORIGINAL VALUES (for restore)
 local orig = {
 	clay = weak(), boost = weak(), font = weak(), fsize = weak(),
 	shadow = weak(), dim = weak(), fx = weak(),
@@ -295,7 +305,6 @@ local function trySet(inst, prop, val)
 	return pcall(function() inst[prop] = val end)
 end
 
----------------------------------------------------------------- CLAY COLOR HELPERS
 local PALETTE = {
 	Color3.fromRGB(235, 87, 87),  Color3.fromRGB(255, 170, 60), Color3.fromRGB(255, 220, 80),
 	Color3.fromRGB(110, 200, 90), Color3.fromRGB(70, 170, 230), Color3.fromRGB(150, 110, 230),
@@ -310,12 +319,11 @@ local function tint(c)
 	local h, s, v = c:ToHSV()
 	return Color3.fromHSV(h, math.min(1, s * CFG.Saturation), math.min(1, v * 1.03))
 end
-local function flatSeq(cs) -- gradient -> one flat clay color
+local function flatSeq(cs)
 	local kp = cs.Keypoints
 	return ColorSequence.new(tint(kp[math.max(1, math.ceil(#kp / 2))].Value))
 end
 
----------------------------------------------------------------- CLASSIFY + PROCESS
 local FX = { ParticleEmitter = true, Trail = true, Beam = true, Fire = true, Smoke = true, Sparkles = true }
 local kindCache = {}
 local function kindOf(inst)
@@ -325,7 +333,7 @@ local function kindOf(inst)
 		k = false
 		if cn == "Terrain" then k = false
 		elseif inst:IsA("BasePart") then k = "part"
-		elseif inst:IsA("Decal") then k = "decal" -- Decal + Texture
+		elseif inst:IsA("Decal") then k = "decal"
 		elseif cn == "SurfaceAppearance" then k = "sa"
 		elseif cn == "SpecialMesh" then k = "smesh"
 		elseif cn == "Shirt" or cn == "Pants" or cn == "ShirtGraphic" then k = "cloth"
@@ -378,7 +386,6 @@ local function boostPart(p)
 	return ch
 end
 
--- VFX -> flat plasticine (no glow, single color, solid beams/trails)
 local function clayFX(inst, cn)
 	if fxDone[inst] then return false end
 	fxDone[inst] = true
@@ -462,7 +469,7 @@ local function procAll(inst)
 			dimmed[inst] = CFG.DimLevel ch = true
 		end
 	elseif k == "text" then
-		if gui and inst:IsDescendantOf(gui) then return false end -- never touch our own panel
+		if gui and inst:IsDescendantOf(gui) then return false end
 		if ON.Font and FONTMODE then
 			if FONTMODE == "face" then
 				if inst.FontFace.Family ~= FONT.Family then
@@ -477,7 +484,7 @@ local function procAll(inst)
 		if CFG.FontScale ~= 1 and not inst.TextScaled
 			and not (CoreGui and not CFG.ScaleCoreGui and inst:IsDescendantOf(CoreGui)) then
 			local s = sized[inst]
-			if s and inst.TextSize ~= s.applied then s = nil end -- the game changed it: new base
+			if s and inst.TextSize ~= s.applied then s = nil end
 			if not s or s.scale ~= CFG.FontScale then
 				local base = s and s.base or inst.TextSize
 				if not orig.fsize[inst] then save("fsize", inst, "TextSize", base) end
@@ -491,7 +498,6 @@ local function procAll(inst)
 	return ch
 end
 
----------------------------------------------------------------- ENVIRONMENT
 local function envSet(list, obj, prop, val, hidden)
 	local ok, cur = pcall(function()
 		if hidden then return (gethiddenproperty(obj, prop)) end
@@ -514,7 +520,6 @@ local function envRestore(list)
 end
 local function terrain() return workspace:FindFirstChildOfClass("Terrain") end
 
--- BOOST (render settings, not lighting looks)
 local envBoost = {}
 local function boostEnv(on)
 	if on then
@@ -537,14 +542,11 @@ local function boostEnv(on)
 		for _, d in ipairs(Lighting:GetDescendants()) do
 			if d:IsA("PostEffect") then envSet(envBoost, d, "Enabled", false) end
 		end
-		if CFG.FPSCap > 0 and setfpscap then pcall(setfpscap, CFG.FPSCap) end
 	else
 		envRestore(envBoost)
-		if CFG.FPSCap > 0 and setfpscap then pcall(setfpscap, 0) end
 	end
 end
 
--- CLAY terrain + water
 local terrainSaved, waterSaved = {}, nil
 local function clayEnv(on)
 	local t = terrain()
@@ -565,7 +567,6 @@ local function clayEnv(on)
 	end
 end
 
--- SHADOW / FOG / CLAY SKY  (always rebuilt together so they never fight each other)
 local envShadow, envFog, envSky = {}, {}, {}
 local SKYFACES = { "SkyboxBk", "SkyboxDn", "SkyboxFt", "SkyboxLf", "SkyboxRt", "SkyboxUp" }
 local OWN_SKY, OWN_ATMO = "ClayBoostSky", "ClayBoostAtmo"
@@ -625,13 +626,11 @@ local function lightEnv()
 end
 local scheduleLight = debounce(lightEnv, 0.3)
 
--- keeps shadow/fog off even if the game sets them again
 local function enforce()
 	if ON.NoShadow and Lighting.GlobalShadows then pcall(function() Lighting.GlobalShadows = false end) end
 	if ON.NoFog and Lighting.FogEnd < 1e7 then pcall(function() Lighting.FogEnd = 1e8 end) end
 end
 
--- DIM LIGHT (tracks games that animate Brightness / Ambient, e.g. day-night cycles)
 local DIMP = { "Brightness", "Ambient", "OutdoorAmbient" }
 local dim = { on = false, base = {}, last = {} }
 local function same(a, b)
@@ -670,7 +669,39 @@ local function dimApply(on)
 	end
 end
 
----------------------------------------------------------------- STRETCHED SCREEN
+local FPSLIST = { "OFF", 60, 90, 120, 144, "MAX" }
+local envFps = {}
+local fpsTouched = false
+local function fpsCapValue()
+	local v = FPSLIST[MODE.FPS]
+	if v == "OFF" then return nil end
+	if v == "MAX" then return 0 end
+	return v
+end
+local function fpsApply()
+	envRestore(envFps)
+	local cap = fpsCapValue()
+	if not cap then
+		if fpsTouched and setfpscap then pcall(setfpscap, 60) end
+		fpsTouched = false
+		return
+	end
+	fpsTouched = true
+	if setfpscap then pcall(setfpscap, cap) end
+	pcall(function()
+		local r = settings().Rendering
+		envSet(envFps, r, "EnableFRM", false)
+		envSet(envFps, r, "FrameRateManager", Enum.FramerateManager.Off)
+	end)
+	pcall(function()
+		envSet(envFps, UserSettings():GetService("UserGameSettings"), "FramerateCap", cap == 0 and 1000 or cap)
+	end)
+end
+local function fpsKeep()
+	local cap = fpsCapValue()
+	if cap and setfpscap then pcall(setfpscap, cap) end
+end
+
 local STRETCH_NAME = "ClayBoostStretch"
 local function stretch(on)
 	pcall(function() RunService:UnbindFromRenderStep(STRETCH_NAME) end)
@@ -684,10 +715,9 @@ local function stretch(on)
 	end
 end
 
----------------------------------------------------------------- LOADING SYSTEM (job queue)
 local jobs, gen = {}, 0
 local pend, ph, pt = {}, 1, 0
-local STAGES = 5
+local STAGES = 3
 local loaded = false
 
 local function addJob(label, stage, list, fn, done, isRestore)
@@ -710,7 +740,6 @@ local function guiRoots()
 	return list
 end
 
--- small targeted job (only instances of the given kinds) - no full reload needed
 local function kindJob(label, kinds, withGui)
 	local list = {}
 	for _, d in ipairs(workspace:GetDescendants()) do
@@ -724,39 +753,20 @@ local function kindJob(label, kinds, withGui)
 	addJob(label, nil, list, procAll, nil, true)
 end
 
-local function addVerify(pass, g, list)
-	local fixes = 0
-	addJob("Verify " .. pass, 5, list, function(inst)
-		if procAll(inst) then fixes += 1 end
-	end, function()
-		if g ~= gen then return end
-		if fixes > 0 and pass < 2 then addVerify(pass + 1, g, workspace:GetDescendants()) else loaded = true end
-	end)
-end
-
 local function startLoad()
 	gen += 1
 	local g = gen
 	loaded = false
-	local all = workspace:GetDescendants() -- one big list, reused by every stage
-	local models = {}
-	addJob("Scan", 1, all, function(inst)
-		if inst.ClassName == "Humanoid" and inst.Parent then models[inst.Parent] = true end
-	end, function()
-		if g ~= gen then return end
-		for _, pl in ipairs(Players:GetPlayers()) do
-			if pl.Character then models[pl.Character] = true end
+	local chars = {}
+	for _, pl in ipairs(Players:GetPlayers()) do
+		if pl.Character then
+			for _, d in ipairs(pl.Character:GetDescendants()) do chars[#chars + 1] = d end
 		end
-		local chars = {}
-		for m in pairs(models) do
-			for _, d in ipairs(m:GetDescendants()) do chars[#chars + 1] = d end
-		end
-		addJob("Players + NPC", 2, chars, procAll)
-		addJob("UI / Font", 3, guiRoots(), procAll)
-		addJob("World", 4, all, procAll, function()
-			if g ~= gen then return end
-			addVerify(1, g, all)
-		end)
+	end
+	addJob("Players", 1, chars, procAll)
+	addJob("UI / Font", 2, guiRoots(), procAll)
+	addJob("World", 3, workspace:GetDescendants(), procAll, function()
+		if g == gen then loaded = true end
 	end)
 end
 
@@ -782,7 +792,7 @@ local function step(budget)
 		local j = jobs[1]
 		if not j then break end
 		if j.gen and j.gen ~= gen then
-			table.remove(jobs, 1) -- stale job from an older load
+			table.remove(jobs, 1)
 		else
 			local list, fn, i, n = j.list, j.fn, j.i, j.n
 			local timeout = false
@@ -815,7 +825,6 @@ local function onAdded(inst)
 	if kindOf(inst) then pt += 1 pend[pt] = inst end
 end
 
--- font size: only text instances, debounced so tapping +/- fast does not stack work
 local applyFontSize = debounce(function()
 	if CFG.FontScale == 1 then restoreCat("fsize") return end
 	kindJob("Font size", { text = true }, true)
@@ -824,7 +833,6 @@ local applyDimObjects = debounce(function()
 	if ON.Dim then kindJob("Dim", { light = true }) end
 end, 0.5)
 
----------------------------------------------------------------- UI
 local function mk(cls, props, parent)
 	local o = Instance.new(cls)
 	for k, v in pairs(props) do o[k] = v end
@@ -843,7 +851,7 @@ local LABEL = {
 	NoShadow = "No Shadow", Dim = "Dim Light", NoFog = "No Fog", Sky = "Clay Sky",
 }
 local ORDER = { "Clay", "Boost", "Font", "Stretch", "NoShadow", "Dim", "NoFog", "Sky" }
-local toggles, vfxBtn = {}, nil
+local toggles, vfxBtn, fpsBtn = {}, nil, nil
 local function refreshToggles()
 	for key, b in pairs(toggles) do
 		b.Text = LABEL[key] .. (ON[key] and ": ON" or ": OFF")
@@ -852,6 +860,11 @@ local function refreshToggles()
 	if vfxBtn then
 		vfxBtn.Text = "VFX: " .. MODE.VFX:upper()
 		vfxBtn.BackgroundColor3 = (MODE.VFX == "clay" and ONC) or (MODE.VFX == "hide" and Color3.fromRGB(190, 120, 60)) or OFFC
+	end
+	if fpsBtn then
+		local v = FPSLIST[MODE.FPS]
+		fpsBtn.Text = "Unlock: " .. tostring(v)
+		fpsBtn.BackgroundColor3 = (v == "OFF") and OFFC or ONC
 	end
 end
 
@@ -892,7 +905,6 @@ local function buildUI()
 	gui = mk("ScreenGui", { Name = "ClayBoostUI", ResetOnSpawn = false, IgnoreGuiInset = true,
 		DisplayOrder = 999, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parent)
 
-	-- loading bar (top center, only while loading)
 	bar = mk("Frame", { AnchorPoint = Vector2.new(0.5, 0), Position = UDim2.new(0.5, 0, 0, 8),
 		Size = UDim2.new(0, 230, 0, 22), BackgroundColor3 = BG, BackgroundTransparency = 0.15,
 		BorderSizePixel = 0, Visible = false }, gui)
@@ -902,13 +914,11 @@ local function buildUI()
 	barText = mk("TextLabel", { Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1,
 		TextColor3 = WHITE, TextSize = 14, Text = "" }, bar)
 
-	-- open button
 	local btn = mk("TextButton", { Name = "Open", AnchorPoint = Vector2.new(1, 0),
 		Position = UDim2.new(1, -10, 0.3, 0), Size = UDim2.new(0, 46, 0, 46), BackgroundColor3 = BG,
 		TextColor3 = WHITE, TextSize = 16, Text = "FPS", AutoButtonColor = false }, gui)
 	corner(btn, 10)
 
-	-- scrollable panel (many options now)
 	panel = mk("ScrollingFrame", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, -64, 0.3, 0),
 		Size = UDim2.new(0, 250, 0, 300), BackgroundColor3 = BG, BackgroundTransparency = 0.05,
 		BorderSizePixel = 0, Visible = false, ScrollBarThickness = 4, CanvasSize = UDim2.new(),
@@ -922,14 +932,14 @@ local function buildUI()
 	mk("TextLabel", { Size = UDim2.new(0.6, 0, 1, 0), BackgroundTransparency = 1, Text = "CLAY BOOST",
 		TextColor3 = Color3.fromRGB(255, 200, 90), TextSize = 16, TextXAlignment = Enum.TextXAlignment.Left }, title)
 	fpsLabel = mk("TextLabel", { AnchorPoint = Vector2.new(1, 0), Position = UDim2.new(1, 0, 0, 0),
-		Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = "-- FPS",
+		Size = UDim2.new(0.4, 0, 1, 0), BackgroundTransparency = 1, Text = "0 FPS",
 		TextColor3 = WHITE, TextSize = 14, TextXAlignment = Enum.TextXAlignment.Right }, title)
 
 	status = mk("TextLabel", { Size = UDim2.new(1, 0, 0, 16), BackgroundTransparency = 1, LayoutOrder = 2,
 		Text = "Idle", TextColor3 = Color3.fromRGB(180, 180, 190), TextSize = 13,
 		TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd }, panel)
 
-	local rows = math.ceil((#ORDER + 1) / 2)
+	local rows = math.ceil((#ORDER + 2) / 2)
 	local grid = mk("Frame", { Size = UDim2.new(1, 0, 0, rows * 32 + (rows - 1) * 5),
 		BackgroundTransparency = 1, LayoutOrder = 3 }, panel)
 	mk("UIGridLayout", { CellSize = UDim2.new(0.5, -3, 0, 32), CellPadding = UDim2.new(0, 6, 0, 5),
@@ -968,7 +978,6 @@ local function buildUI()
 	toggle("NoFog", 7, function() lightEnv() end)
 	toggle("Sky", 8, function() lightEnv() end)
 
-	-- VFX cycle button: clay -> hide -> off
 	vfxBtn = mk("TextButton", { LayoutOrder = #ORDER + 1, BackgroundColor3 = OFFC, TextColor3 = WHITE,
 		TextSize = 12, Text = "VFX", AutoButtonColor = true }, grid)
 	corner(vfxBtn, 6)
@@ -979,7 +988,15 @@ local function buildUI()
 		if MODE.VFX ~= "off" then kindJob("VFX", { fx = true }) end
 	end))
 
-	-- generic  [-]  label  [+]  row
+	fpsBtn = mk("TextButton", { LayoutOrder = #ORDER + 2, BackgroundColor3 = ONC, TextColor3 = WHITE,
+		TextSize = 12, Text = "Unlock", AutoButtonColor = true }, grid)
+	corner(fpsBtn, 6)
+	track(fpsBtn.Activated:Connect(function()
+		MODE.FPS = MODE.FPS % #FPSLIST + 1
+		fpsApply()
+		refreshToggles()
+	end))
+
 	local function stepper(order, fmt, key, lo, hi, delta, onChange)
 		local row = mk("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = order }, panel)
 		local lbl = mk("TextLabel", { Position = UDim2.new(0.25, 0, 0, 0), Size = UDim2.new(0.5, 0, 1, 0),
@@ -1034,8 +1051,8 @@ local function buildUI()
 	refreshToggles()
 end
 
----------------------------------------------------------------- MAIN LOOP
-local fpsAcc, fpsN, rescanT, enfT, lastTxt = 0, 0, 0, 0, ""
+local fpsAcc, fpsN, rescanT, enfT, lastTxt, uiT, fpsT = 0, 0, 0, 0, "", 0, 0
+local slow, skipN = 0.016, 0
 local unloading = false
 
 local function updateUI(dt)
@@ -1044,6 +1061,9 @@ local function updateUI(dt)
 		if fpsLabel then fpsLabel.Text = ("%d FPS"):format(math.floor(fpsN / fpsAcc + 0.5)) end
 		fpsAcc, fpsN = 0, 0
 	end
+	uiT += dt
+	if uiT < 0.25 then return end
+	uiT = 0
 	local j = jobs[1]
 	local text, frac
 	if j and j.stage then
@@ -1072,6 +1092,8 @@ function Unload(silent)
 	unloading = true
 	ON.Clay, ON.Boost, ON.Font, ON.NoShadow, ON.Dim, ON.NoFog, ON.Sky = false, false, false, false, false, false, false
 	MODE.VFX = "off"
+	MODE.FPS = 1
+	fpsApply()
 	CFG.FontScale = 1
 	jobs = {}
 	stretch(false)
@@ -1083,12 +1105,14 @@ function Unload(silent)
 	restoreCat("shadow") restoreCat("dim") restoreCat("fx")
 	if gui then gui:Destroy() gui = nil end
 	local function finish()
-		for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
-		conns = {}
+		for i = #conns, 1, -1 do
+			pcall(function() conns[i]:Disconnect() end)
+			conns[i] = nil
+		end
 		G.ClayBoost = nil
+		G.ClayBoostConns = nil
 	end
 	if silent then
-		-- re-execution: restore quickly, then hand over
 		local t = os.clock()
 		while jobs[1] and os.clock() - t < 3 do step(1) end
 		finish()
@@ -1100,12 +1124,12 @@ function Unload(silent)
 	end
 end
 
----------------------------------------------------------------- START
 loadFont()
 buildUI()
 if ON.Boost then boostEnv(true) end
 if ON.Clay then clayEnv(true) end
 if ON.Stretch then stretch(true) end
+fpsApply()
 lightEnv()
 if ON.Dim then dimApply(true) end
 
@@ -1124,8 +1148,14 @@ track(RunService.Heartbeat:Connect(function(dt)
 	local j = jobs[1]
 	local heavy = j and j.label ~= "Rescan" and not tostring(j.label):find("^Verify")
 	local budget = heavy and CFG.LoadBudget or CFG.WatchBudget
-	if dt > 0.05 then budget *= 0.25 elseif dt > 0.025 then budget *= 0.5 end -- phone struggling: be gentler
-	step(budget)
+	slow = slow * 0.9 + dt * 0.1
+	skipN += 1
+	if not (slow > 0.045 and skipN % 4 ~= 0) then
+		if dt > 0.05 then budget *= 0.25 elseif dt > 0.025 then budget *= 0.5 end
+		step(budget)
+	end
+	fpsT += dt
+	if fpsT >= 5 then fpsT = 0 fpsKeep() end
 	updateUI(dt)
 	enfT += dt
 	if enfT >= 0.5 then enfT = 0 enforce() end
@@ -1140,3 +1170,4 @@ end))
 
 startLoad()
 G.ClayBoost = { Unload = Unload, Config = CFG, State = ON, Mode = MODE, Rescan = startLoad }
+
